@@ -29,6 +29,18 @@
       "types": "./dist/transportr.d.ts",
       "import": "./dist/transportr.js"
     },
+    "./http-error": {
+      "types": "./dist/http-error.d.ts",
+      "import": "./dist/http-error.js"
+    },
+    "./response-status": {
+      "types": "./dist/response-status.d.ts",
+      "import": "./dist/response-status.js"
+    },
+    "./constants": {
+      "types": "./dist/constants.d.ts",
+      "import": "./dist/constants.js"
+    },
     "./request-header": {
       "types": "./dist/request-header.d.ts",
       "import": "./dist/request-header.js"
