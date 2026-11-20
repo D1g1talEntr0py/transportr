@@ -55,4 +55,71 @@ describe('Abort All', () => {
 			Transportr.unregister(configuredRegistration);
 		}
 	});
+
+	it('should cancel a raw response body after headers are returned', async () => {
+		const transportr = new Transportr(server.url);
+		let bodyCancelled = false;
+		let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const completeListener = vi.fn();
+		const allCompleteListener = vi.fn();
+		const completeRegistration = Transportr.register(Transportr.RequestEvent.COMPLETE, completeListener);
+		const allCompleteRegistration = Transportr.register(Transportr.RequestEvent.ALL_COMPLETE, allCompleteListener);
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new ReadableStream({
+			start(controller) { bodyController = controller },
+			cancel() { bodyCancelled = true }
+		}), { status: 200, headers: { 'content-type': 'text/plain' } }));
+
+		try {
+			const response = await transportr.request('/slow-body');
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(completeListener).not.toHaveBeenCalled();
+
+			Transportr.abortAll();
+			await vi.waitFor(() => expect(bodyCancelled).toBe(true));
+			expect(response.body).toBeTruthy();
+			expect(completeListener).not.toHaveBeenCalled();
+			expect(allCompleteListener).not.toHaveBeenCalled();
+		} finally {
+			bodyController?.error(new Error('test cleanup'));
+			Transportr.unregister(completeRegistration);
+			Transportr.unregister(allCompleteRegistration);
+		}
+	});
+
+	it('should release a raw response when the caller explicitly disposes it', async () => {
+		const transportr = new Transportr(server.url);
+		const cancel = vi.fn();
+		const response = new Response(new ReadableStream({ cancel }), { status: 200 });
+		vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
+
+		const ownedResponse = await transportr.request('/disposable');
+		ownedResponse.dispose();
+		ownedResponse.dispose();
+
+		await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+	});
+
+	it('should abort only operations owned by the instance', async () => {
+		const first = new Transportr(server.url);
+		const second = new Transportr(server.url);
+		let call = 0;
+		vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => new Promise((resolve, reject) => {
+			call++;
+			const signal = init?.signal;
+			if (signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return }
+			if (call === 1) {
+				signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+			} else {
+				setTimeout(() => resolve(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })), 10);
+			}
+		}));
+		const firstRequest = first.get('/delay/2000');
+		const secondRequest = second.get('/delay/2000');
+
+		await vi.waitFor(() => expect(call).toBe(2));
+		first.abortAll();
+
+		await expect(firstRequest).rejects.toThrow();
+		await expect(secondRequest).resolves.toBeDefined();
+	});
 });

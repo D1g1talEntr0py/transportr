@@ -4,10 +4,21 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // It must run in a Node.js environment where `document` is not globally available,
 // and where jsdom is mocked to fail so we can test the catch() branch.
 
-vi.mock('jsdom', () => { throw new Error('Cannot find module "jsdom"') });
+const jsdomMock = vi.hoisted(() => ({ fail: true }));
+
+vi.mock('jsdom', () => {
+	if (jsdomMock.fail) { throw new Error('Cannot find module "jsdom"') }
+
+	return {
+		JSDOM: class {
+			window = { document: {}, DOMParser: class {}, NodeFilter: {} };
+		}
+	};
+});
 
 describe('response-handlers domReady error path', () => {
 	beforeEach(() => {
+		jsdomMock.fail = true;
 		vi.resetModules();
 	});
 
@@ -33,5 +44,16 @@ describe('response-handlers domReady error path', () => {
 			if (savedDOMParser !== undefined) { globalThis.DOMParser = savedDOMParser }
 			if (savedDocumentFragment !== undefined) { globalThis.DocumentFragment = savedDocumentFragment }
 		}
+	});
+
+	it('should reject browser-only loaders promptly in Node even when private jsdom is available', async () => {
+		jsdomMock.fail = false;
+		vi.resetModules();
+		const { handleCss, handleImage, handleScript } = await import('../src/response-handlers.js');
+		const response = new Response('body {}');
+
+		await expect(handleScript(response)).rejects.toThrow('Script loading is only supported in a browser environment');
+		await expect(handleCss(new Response('body {}'))).rejects.toThrow('Stylesheet loading is only supported in a browser environment');
+		await expect(handleImage(new Response('image'))).rejects.toThrow('Image loading is only supported in a browser environment');
 	});
 });

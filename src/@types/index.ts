@@ -1,34 +1,59 @@
+import { RequestHeader } from '@src/request-header';
 import type { Subscription } from '@d1g1tal/subscribr';
 import type { ResponseStatus } from '@src/response-status';
-import type { RequestHeader } from '@src/request-header';
 import type { ContentType } from '@src/content-type';
 import type { HttpError } from '@src/http-error';
-import type { HttpErrorOptions, Json, JsonPrimitive, JsonArray, JsonObject, JsonValue, JsonString, ResponseBody, RequestTiming, ServerSentEvent, DownloadProgress, Result, RetryInfo } from '@src/@types/core';
+import type { HttpErrorOptions, Json, JsonPrimitive, JsonArray, JsonObject, JsonValue, JsonString, ResponseBody, RequestTiming, ServerSentEvent, TransferStatus, ProgressEventHandler, Result, RetryInfo } from '@src/@types/core';
 
-type Prettify<T> = T extends infer U ? { [K in keyof U]: U[K] } : never;
-type LiteralUnion<T> = T | (string & {});
+type Expand<T> = T extends infer U ? { [K in keyof U]: U[K] } : never;
 
 interface TypedResponse<T> extends Response {
 	json: () => Promise<T>;
 }
 
-type RequestBody = BodyInit | JsonObject;
+/** A raw response whose caller can explicitly release its body ownership. */
+interface DisposableResponse<T> extends TypedResponse<T> {
+	dispose: VoidFunction;
+}
+
+/** A parsed stream whose caller can explicitly release an unstarted or active stream. */
+type DisposableAsyncIterable<T> = AsyncIterable<T> & { dispose: VoidFunction };
+
+type RequestBody<T = Uint8Array> = Exclude<BodyInit, ReadableStream> | JsonObject | ReadableStream<T>;
+type BufferableRequestBody = Exclude<RequestBody, FormData | ReadableStream | URLSearchParams>;
 type TypedArray = Int8Array | Uint8Array | Uint8ClampedArray | Int16Array | Uint16Array | Int32Array | Uint32Array | Float32Array | Float64Array | BigInt64Array | BigUint64Array;
 type RequestMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS' | 'CONNECT' | 'TRACE';
 type RequestBodyMethod = Extract<RequestMethod, 'POST' | 'PUT' | 'PATCH' | 'DELETE'>;
 type RequestNoBodyMethod = Exclude<RequestMethod, RequestBodyMethod>;
-type RequestHeaders = Prettify<TypedHeaders & { [K in Exclude<typeof RequestHeader[keyof typeof RequestHeader], keyof TypedHeaders>]?: string; } & HeadersInit>;
-type SearchParameterValue = string | number | boolean;
-type SearchParameters = string | string[][] | Record<string, SearchParameterValue> | URLSearchParams | undefined;
+type RequestHeaders = Headers | [string, string][] | Expand<TypedHeaders & { [headerName: string]: string; }>;
+type SearchParameters = string | string[][] | Record<string, string | number | boolean | undefined> | URLSearchParams | undefined;
 type AuthorizationScheme = 'Basic' | 'Bearer' | 'Digest' | 'HOBA' | 'Mutual' | 'Negotiate' | 'OAuth' | 'SCRAM-SHA-1' | 'SCRAM-SHA-256' | 'vapid';
-type ResponseHandler<T extends ResponseBody = ResponseBody> = (response: Response) => Promise<T>;
-type RequestLifecycleEvent = 'configured' | 'success' | 'error' | 'aborted' | 'timeout' | 'retry' | 'complete' | 'all-complete';
+/** Trusted fetch-related attributes applied to the element a DOM loader injects (`<script>`, `<link>` or `<img>`). */
+type ElementAttributes = {
+	/** CSP nonce copied to the transient script or stylesheet element. */
+	nonce?: string,
+	/** Subresource Integrity metadata copied to the transient resource element. */
+	integrity?: string,
+	/** Cross-origin mode for the resource element. */
+	crossOrigin?: HTMLImageElement['crossOrigin'],
+	/** Referrer policy for the resource element. */
+	referrerPolicy?: HTMLScriptElement['referrerPolicy']
+};
+/** Optional cancellation and trusted element attributes for explicit DOM loaders. */
+type ResourceLoaderOptions = ElementAttributes & {
+	/** Settles the loader with an AbortError when aborted. */
+	signal?: AbortSignal
+};
+/** An applied stylesheet whose caller removes it and releases its object URL via `dispose()`. */
+type DisposableStylesheet = HTMLLinkElement & { dispose: VoidFunction };
+type ResponseHandler<T extends ResponseBody = ResponseBody> = (response: Response, options?: ResourceLoaderOptions) => Promise<T>;
+type RequestLifecycleEvent = keyof RequestEventDataMap;
 type RequestEventHandler = (event: Event, data: unknown) => void;
-type Entry<K, V> = [K, V];
-type Entries<K, V> = Entry<K, V>[];
-type ReadOnlyEntries<K, V> = readonly Entry<K, V>[];
+type Entries<K, V> = Array<[K, V]>;
+type ReadOnlyEntries<K, V> = ReadonlyArray<[K, V]>;
 
-type AbortSignalEvent = Event & { target: AbortSignal };
+type AbortSignalEvent = Expand<Omit<Event, 'target'> & { readonly target: AbortSignal | null }>;
+
 type AbortEvent = CustomEvent<{ cause: 'AbortError' }>;
 type TimeoutEvent = CustomEvent<{ cause: 'TimeoutError' }>;
 
@@ -37,16 +62,15 @@ type AbortOptions = {
 	timeout?: number
 };
 
-type MediaTypeValues = LiteralUnion<typeof ContentType[keyof typeof ContentType]>;
 type TypedHeaders = {
 	[RequestHeader.AUTHORIZATION]?: `${AuthorizationScheme} ${string}` | AuthorizationScheme;
-	[RequestHeader.ACCEPT]?: MediaTypeValues;
-	[RequestHeader.CONTENT_TYPE]?: MediaTypeValues;
+	[RequestHeader.ACCEPT]?: ContentType;
+	[RequestHeader.CONTENT_TYPE]?: ContentType;
 };
 
 type EventRegistration = Subscription;
 type SanitizationPreset = 'strict' | 'balanced' | 'relaxed' | 'bypass';
-type SanitizationPolicy = {
+type SanitizationOptions = {
 	preset?: SanitizationPreset;
 	preserveTemplateScripts?: boolean;
 	templateScriptTypes?: string[];
@@ -68,21 +92,18 @@ type SanitizationPolicy = {
 	 */
 	allowScripts?: boolean;
 };
+type SanitizationConfiguration = Required<SanitizationOptions>;
 
-type MethodBody = {
-	method?: RequestBodyMethod;
-	body?: RequestBody;
-} | {
-	method: RequestNoBodyMethod;
-	body?: never;
-};
+type RequestMethodOptions =
+	| { method?: RequestBodyMethod; body?: RequestBody }
+	| { method: RequestNoBodyMethod; body?: never };
 
-type RequestOptions = Prettify<{
-	/** A Headers object, an object literal, or an array of two-item arrays to set request's headers. */
-	headers?: RequestHeaders;
+type RequestOptions = Expand<{
 	searchParams?: SearchParameters;
 	timeout?: number;
 	global?: boolean;
+	/** Custom fetch implementation to use for this request (e.g. for SSR frameworks or testing). */
+	fetch?: typeof globalThis.fetch;
 	/** Lifecycle hooks for this request. Instance and global hooks run first, then per-request hooks. */
 	hooks?: HookOptions;
 	/** Retry configuration. A number sets the retry limit; an object provides fine-grained control. */
@@ -92,13 +113,19 @@ type RequestOptions = Prettify<{
 	/** XSRF/CSRF protection. When set (or true), reads a cookie and sets a request header. */
 	xsrf?: boolean | XsrfOptions;
 	/** Callback invoked with download progress information. Only works when the response has a body stream. */
-	onDownloadProgress?: (progress: DownloadProgress) => void;
+	onDownloadProgress?: ProgressEventHandler;
 	/** Callback invoked with upload progress as the request body is sent. Requires ReadableStream request body support. */
-	onUploadProgress?: (progress: DownloadProgress) => void;
-	/** When false, methods return Result tuples instead of throwing. Defaults to true (throw on error). */
+	onUploadProgress?: ProgressEventHandler;
+	/** When false, this request returns a Result tuple instead of throwing. */
 	unwrap?: boolean;
 	/** When false, the response body is not read into `HttpError.entity`. Defaults to true. */
 	captureErrorBody?: boolean;
+	/** Maximum UTF-8 byte prefix captured in `HttpError.entity`. Defaults to 65536; zero captures no bytes. */
+	maxErrorBodyBytes?: number;
+	/** Maximum UTF-8 byte length of one SSE event or NDJSON record. Defaults to 1048576; zero rejects any non-empty record. */
+	maxStreamRecordBytes?: number;
+	/** Trusted attributes applied to the element injected by `getScript()`, `getStylesheet()` or `getImage()`. */
+	elementAttributes?: ElementAttributes;
 	/**
 	 * User-friendly sanitization preset for HTML/XML/fragment responses.
 	 * - strict: default DOMPurify behavior
@@ -111,32 +138,39 @@ type RequestOptions = Prettify<{
 	 * Advanced sanitization policy for HTML/XML/fragment responses.
 	 * Use this to preserve inert template scripts while keeping sanitization enabled.
 	 */
-	sanitization?: SanitizationPolicy;
-	} & Omit<RequestInit, 'headers' | 'body' | 'method'> & MethodBody>;
+	sanitization?: SanitizationOptions;
+} & Omit<RequestInit, 'body' | 'method' | 'headers'> & { headers?: RequestHeaders } & RequestMethodOptions>;
+
+/** Request options with the fields initialized by request processing. */
+type RequestConfiguration<Options extends RequestOptions = RequestOptions> = Options extends RequestOptions ? Expand<Omit<Options, 'headers' | 'searchParams' | 'signal' | 'global'> & {
+	headers: Headers;
+	searchParams: URLSearchParams;
+	signal: AbortSignal;
+	global: boolean;
+}> : never;
 
 /** Configuration for retry behavior on failed requests. */
 type RetryOptions = {
-	/** Maximum number of retry attempts. Defaults to 0 (no retries). */
+	/** Maximum number of retry attempts. Must be a finite non-negative safe integer. Defaults to 0 (no retries). */
 	limit?: number;
 	/** HTTP status codes that trigger a retry. Defaults to [408, 413, 429, 500, 502, 503, 504]. */
 	statusCodes?: number[];
 	/** HTTP methods allowed to retry. Defaults to ['GET', 'PUT', 'HEAD', 'DELETE', 'OPTIONS']. */
 	methods?: RequestMethod[];
-	/** Delay in ms before the first retry, or a function receiving the attempt number (1-based) returning ms. Defaults to 300. */
+	/** Finite non-negative delay in ms before the first retry, or a function receiving the attempt number (1-based) returning ms. Numeric delays cannot exceed the platform timer range. Defaults to 300. */
 	delay?: number | ((attempt: number) => number);
-	/** Multiplier applied to delay after each attempt. Defaults to 2. */
+	/** Finite non-negative multiplier applied to delay after each retry. Computed overflow stops retrying rather than scheduling a clamped timer. Defaults to 2. */
 	backoffFactor?: number;
 };
 
 /** Configuration for XSRF/CSRF token handling. */
 type XsrfOptions = {
-	/** The name of the cookie to read the token from. Defaults to 'XSRF-TOKEN'. */
 	cookieName?: string;
 	/** The request header name to set the token on. Defaults to 'X-XSRF-TOKEN'. */
 	headerName?: string;
+	/** Whether to attach the XSRF token to cross-origin requests. Defaults to false. */
+	allowCrossOrigin?: boolean;
 };
-
-/** Hook called before each request. Can modify the request options. */
 type BeforeRequestHook = (options: RequestOptions, url: URL) => RequestOptions | void | Promise<RequestOptions | void>;
 /** Hook called after each successful response. Can modify or replace the response. */
 type AfterResponseHook = (response: Response, options: RequestOptions) => Response | void | Promise<Response | void>;
@@ -151,13 +185,13 @@ type HookOptions = {
 };
 
 /** Fully resolved retry configuration with all defaults applied. */
-type NormalizedRetryOptions = Required<RetryOptions>;
+type RetryConfiguration = Required<RetryOptions>;
 
 /** Maps request event names to their typed data payloads. */
 type RequestEventDataMap = {
-	configured: RequestOptions;
+	configured: RequestConfiguration;
 	success: ResponseBody;
-	error: import('@src/http-error').HttpError;
+	error: HttpError;
 	aborted: undefined;
 	timeout: undefined;
 	retry: RetryInfo;
@@ -178,6 +212,7 @@ export type {
 	JsonArray,
 	JsonObject,
 	JsonValue,
+	Expand,
 	AbortEvent,
 	TimeoutEvent,
 	AbortSignalEvent,
@@ -185,11 +220,13 @@ export type {
 	AfterResponseHook,
 	BeforeErrorHook,
 	BeforeRequestHook,
-	DownloadProgress,
+	TransferStatus,
+	ProgressEventHandler,
 	EventRegistration,
 	HookOptions,
 	HttpErrorOptions,
 	RequestBody,
+	BufferableRequestBody,
 	RequestBodyMethod,
 	RequestEventHandler,
 	RequestEventDataMap,
@@ -200,21 +237,28 @@ export type {
 	RequestLifecycleEvent,
 	RequestMethod,
 	RequestOptions,
+	RequestConfiguration,
 	RequestTiming,
-	NormalizedRetryOptions,
+	RetryConfiguration,
 	PublishOptions,
 	RetryOptions,
 	Result,
 	ServerSentEvent,
 	TypedRequestEventHandler,
 	TypedResponse,
+	DisposableResponse,
+	DisposableAsyncIterable,
+	DisposableStylesheet,
+	ElementAttributes,
 	ResponseBody,
 	ResponseHandler,
+	ResourceLoaderOptions,
 	ResponseStatus,
+	ContentType,
 	SearchParameters,
-	SearchParameterValue,
 	SanitizationPreset,
-	SanitizationPolicy,
+	SanitizationOptions,
+	SanitizationConfiguration,
 	TypedArray,
 	XsrfOptions
 };

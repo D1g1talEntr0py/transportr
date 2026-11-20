@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import DOMPurify from 'dompurify';
 import { Transportr } from '../src/transportr.js';
 import { ContentType } from '../src/content-type.js';
 
@@ -50,6 +51,50 @@ describe('Response Handlers', () => {
 		expect(doc.querySelector('script')).toBeNull();
 	});
 
+	it('should not mutate application-owned DOMPurify configuration', async () => {
+		let applicationHookCalls = 0;
+		DOMPurify.setConfig({ ALLOWED_TAGS: [ 'p' ] });
+		DOMPurify.addHook('uponSanitizeElement', () => { applicationHookCalls++ });
+		try {
+			mockFetch.mockResolvedValue(new Response('<div>library</div><script>alert(1)</script>', {
+				headers: { 'Content-Type': ContentType.HTML }
+			}));
+
+			const document_ = await transportr.getHtml('/owned-sanitizer') as Document;
+			expect(document_.querySelector('div')?.textContent).toBe('library');
+
+			const applicationMarkup = DOMPurify.sanitize('<p>kept</p><div>removed</div>');
+			expect(applicationMarkup).toContain('<p>kept</p>');
+			expect(applicationMarkup).not.toContain('<div>removed</div>');
+			expect(applicationHookCalls).toBeGreaterThan(0);
+		} finally {
+			DOMPurify.clearConfig();
+			DOMPurify.removeAllHooks();
+		}
+	});
+
+	it('should isolate concurrent sanitization policies', async () => {
+		mockFetch
+			.mockResolvedValueOnce(new Response('<p onclick="run()">trusted</p><script src="/trusted.js"></script>', {
+				headers: { 'Content-Type': ContentType.HTML }
+			}))
+			.mockResolvedValueOnce(new Response('<p onclick="run()">strict</p><script>alert(1)</script>', {
+				headers: { 'Content-Type': ContentType.HTML }
+			}));
+
+		const [ trusted, strict ] = await Promise.all([
+			transportr.getHtml('/concurrent-trusted', { sanitization: { allowScripts: true } }),
+			transportr.getHtml('/concurrent-strict')
+		]);
+
+		const trustedDocument = trusted as Document;
+		const strictDocument = strict as Document;
+		expect(trustedDocument.querySelector('script')).not.toBeNull();
+		expect(trustedDocument.querySelector('p')?.getAttribute('onclick')).toBe('run()');
+		expect(strictDocument.querySelector('script')).toBeNull();
+		expect(strictDocument.querySelector('p')?.getAttribute('onclick')).toBeNull();
+	});
+
 	it('should handle and sanitize XML responses', async () => {
 		const maliciousXml = '<?xml version="1.0" encoding="UTF-8"?><root><user role="admin">test</user><script>alert("XSS")</script><link href="javascript:alert(1)" onclick="alert(2)">safe</link></root>';
 		const mockResponse = new Response(maliciousXml, {
@@ -80,6 +125,17 @@ describe('Response Handlers', () => {
 
 		expect(doc.documentElement.namespaceURI).toBe('urn:example:catalog');
 		expect(doc.getElementsByTagNameNS('urn:example:catalog', 'item')[0]?.textContent).toBe('Kind of Blue');
+	});
+
+	it('should preserve single-quoted XML namespaces and namespaced attributes', async () => {
+		const namespacedXml = "<catalog xmlns='urn:example:catalog' xmlns:meta='urn:example:meta'><item meta:code='blue'>Kind of Blue</item></catalog>";
+		mockFetch.mockResolvedValue(new Response(namespacedXml, { headers: { 'Content-Type': ContentType.XML } }));
+
+		const doc = await transportr.getXml('/namespaced.xml') as Document;
+		const item = doc.getElementsByTagNameNS('urn:example:catalog', 'item')[0];
+
+		expect(doc.querySelector('parsererror')).toBeNull();
+		expect(item?.getAttributeNS('urn:example:meta', 'code')).toBe('blue');
 	});
 
 	it('should strip event handler attributes from XML without discarding the element', async () => {
@@ -299,6 +355,35 @@ describe('Response Handlers', () => {
 		expect(fragment.querySelectorAll('script')).toHaveLength(1);
 		expect(fragment.querySelector('#custom')?.getAttribute('type')).toBe('text/x-my-template');
 		expect(fragment.querySelector('#custom')?.textContent).toContain('{{ value }}');
+	});
+
+	it('should normalize custom template types and preserve surrounding markup', async () => {
+		const html = '<p>before</p><script type=" TEXT/X-CUSTOM "> <b>{{value}}</b> </script><span>after</span><script type="text/x-other">discard</script>';
+		mockFetch.mockResolvedValue(new Response(html, {
+			headers: { 'Content-Type': ContentType.HTML }
+		}));
+
+		const fragment = await transportr.getHtmlFragment('/templates', {
+			sanitization: { templateScriptTypes: [ 'text/x-custom' ] }
+		}) as DocumentFragment;
+
+		expect(fragment.textContent).toContain('before');
+		expect(fragment.textContent).toContain('after');
+		expect(fragment.querySelector('script')?.getAttribute('type')).toBe(' TEXT/X-CUSTOM ');
+		expect(fragment.querySelector('script')?.textContent).toContain('{{value}}');
+		expect(fragment.querySelectorAll('script')).toHaveLength(1);
+	});
+
+	it('should let an explicit false script policy override instance defaults', async () => {
+		mockFetch.mockResolvedValue(new Response('<p>content</p><script>alert(1)</script>', {
+			headers: { 'Content-Type': ContentType.HTML }
+		}));
+		const client = new Transportr('https://example.com', { sanitization: { allowScripts: true } });
+
+		const fragment = await client.getHtmlFragment('/strict', { sanitization: { allowScripts: false } }) as DocumentFragment;
+
+		expect(fragment.querySelector('p')?.textContent).toBe('content');
+		expect(fragment.querySelector('script')).toBeNull();
 	});
 
 	it('should preserve leading script tags in HTML fragments when sanitizePreset is bypass', async () => {

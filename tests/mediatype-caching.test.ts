@@ -35,4 +35,20 @@ describe('MediaType Caching Optimization', () => {
 		// The exact content type is already in the pre-populated cache, so nothing needs parsing.
 		expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(1);
 	});
+
+	it('should invalidate cached handler resolution when a public handler is registered', async () => {
+		const contentType = 'application/x-cache-invalidation';
+		const transportr = new Transportr(server.url);
+		const handler = async (response: Response): Promise<string> => `custom:${await response.text()}`;
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('payload', { headers: { 'content-type': contentType } }));
+
+		try {
+			await expect(transportr.get('/json')).resolves.toBeUndefined();
+
+			Transportr.registerContentTypeHandler(contentType, handler);
+			await expect(transportr.get('/json')).resolves.toBe('custom:payload');
+		} finally {
+			Transportr.unregisterContentTypeHandler(contentType);
+		}
+	});
 });

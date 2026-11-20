@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Transportr } from '../src/transportr.js';
 import { ContentType } from '../src/content-type.js';
+import { handleCss, handleImage, handleScript } from '../src/response-handlers.js';
 
 describe('Response Handlers (browser)', () => {
 	const transportr = new Transportr('https://example.com');
@@ -217,10 +218,26 @@ describe('Response Handlers (browser)', () => {
 	// jsdom never fetches subresources, so `<script>`, `<link>` and `<img>` built from object URLs
 	// never emit load/error events there. Only a real browser can exercise these success paths.
 	describe('resource-loading handlers', () => {
+		const originalCreateObjectURL = URL.createObjectURL;
+		const originalRevokeObjectURL = URL.revokeObjectURL;
+		let revokedURLs: string[];
+
+		beforeEach(() => { revokedURLs = [] });
+
 		afterEach(() => {
 			for (const link of document.head.querySelectorAll('link[rel="stylesheet"]')) { link.remove() }
 			Reflect.deleteProperty(globalThis, '__transportrScriptRan');
+			URL.createObjectURL = originalCreateObjectURL;
+			URL.revokeObjectURL = originalRevokeObjectURL;
 		});
+
+		const mockObjectURL = (): void => {
+			URL.createObjectURL = vi.fn((blob: Blob) => originalCreateObjectURL.call(URL, blob));
+			URL.revokeObjectURL = vi.fn((url: string) => {
+				revokedURLs.push(url);
+				originalRevokeObjectURL.call(URL, url);
+			});
+		};
 
 		it('should execute the script and remove the injected element', async () => {
 			mockFetch.mockResolvedValue(new Response(
@@ -261,6 +278,138 @@ describe('Response Handlers (browser)', () => {
 			mockFetch.mockResolvedValue(new Response('not an image', { headers: { 'Content-Type': ContentType.PNG } }));
 
 			await expect(transportr.getImage('/image.png')).rejects.toMatchObject({ cause: { message: 'Image failed to load' } });
+		});
+
+		it('should retain a loaded stylesheet until explicitly disposed', async () => {
+			mockObjectURL();
+			let insertedLink: HTMLLinkElement | undefined;
+			const appendChild = Element.prototype.appendChild;
+			vi.spyOn(document.head, 'appendChild').mockImplementation((node) => {
+				insertedLink = node as HTMLLinkElement;
+				return appendChild.call(document.head, node);
+			});
+			const response = new Response('body { color: red; }', { headers: { 'Content-Type': ContentType.CSS } });
+			const loading = handleCss(response);
+			const link = await loading;
+
+			expect(insertedLink).toBe(link);
+			expect(link.isConnected).toBe(true);
+			link.dispose();
+			expect(link.isConnected).toBe(false);
+			expect(revokedURLs.length).toBeGreaterThanOrEqual(1);
+		});
+
+		it('should apply stylesheet resource attributes and make disposal idempotent', async () => {
+			mockObjectURL();
+			let insertedLink: HTMLLinkElement | undefined;
+			const appendChild = Element.prototype.appendChild;
+			vi.spyOn(document.head, 'appendChild').mockImplementation((node) => {
+				insertedLink = node as HTMLLinkElement;
+				const result = appendChild.call(document.head, node);
+				insertedLink.dispatchEvent(new Event('load'));
+				return result;
+			});
+
+			const link = await handleCss(new Response('body {}'), {
+				nonce: 'style-nonce',
+				integrity: 'sha256-test',
+				crossOrigin: 'anonymous',
+				referrerPolicy: 'no-referrer'
+			});
+
+			expect(link.nonce).toBe('style-nonce');
+			expect(link.integrity).toBe('sha256-test');
+			expect(link.crossOrigin).toBe('anonymous');
+			expect(link.referrerPolicy).toBe('no-referrer');
+			link.dispose();
+			link.dispose();
+			expect(link.isConnected).toBe(false);
+			expect(revokedURLs).toHaveLength(1);
+		});
+
+		it('should reject and remove a failed script with listeners released', async () => {
+			mockObjectURL();
+			const appendChild = Element.prototype.appendChild;
+			vi.spyOn(document.head, 'appendChild').mockImplementation((node) => {
+				URL.revokeObjectURL((node as HTMLScriptElement).src);
+				return appendChild.call(document.head, node);
+			});
+			const loading = handleScript(new Response('throw new Error()', { headers: { 'Content-Type': ContentType.JAVA_SCRIPT } }));
+		await expect(loading).rejects.toThrow('Script failed to load');
+			const script = document.head.querySelector('script[src^="blob:"]') as HTMLScriptElement | null;
+
+			expect(script).toBeNull();
+			expect(revokedURLs.length).toBeGreaterThanOrEqual(1);
+		});
+
+		it('should settle an image loader on abort and release its listeners', async () => {
+			const controller = new AbortController();
+			const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), (character) => character.charCodeAt(0));
+			const loading = handleImage(new Response(png, { headers: { 'Content-Type': ContentType.PNG } }), { signal: controller.signal });
+			controller.abort();
+
+			await expect(loading).rejects.toBeInstanceOf(DOMException);
+			await expect(loading).rejects.toMatchObject({ name: 'AbortError' });
+			expect(revokedURLs).toHaveLength(0);
+		});
+
+		it('should reject promptly and revoke the URL when Image is unavailable', async () => {
+			mockObjectURL();
+			const imageConstructor = window.Image;
+			Object.defineProperty(window, 'Image', { value: undefined, configurable: true });
+			try {
+				await expect(handleImage(new Response(new Blob(['image'])))).rejects.toThrow();
+				expect(revokedURLs).toHaveLength(1);
+			} finally {
+				Object.defineProperty(window, 'Image', { value: imageConstructor, configurable: true });
+			}
+		});
+
+		it('should apply trusted CSP attributes to script loaders', async () => {
+			mockObjectURL();
+			let insertedScript: HTMLScriptElement | undefined;
+			const appendChild = Element.prototype.appendChild;
+			vi.spyOn(document.head, 'appendChild').mockImplementation((node) => {
+				insertedScript = node as HTMLScriptElement;
+				return appendChild.call(document.head, node);
+			});
+			const loading = handleScript(new Response('globalThis.__transportrScriptRan = true;'), {
+				nonce: 'trusted-nonce',
+				integrity: 'sha256-8QErwmk1laTOu+37fKQW6cUBuyrGtJ2b8hWYV5QtRyQ=',
+				crossOrigin: 'anonymous',
+				referrerPolicy: 'no-referrer'
+			});
+			await vi.waitFor(() => expect(insertedScript).toBeDefined());
+			const script = insertedScript!;
+			expect(script.nonce).toBe('trusted-nonce');
+			expect(script.integrity).toBe('sha256-8QErwmk1laTOu+37fKQW6cUBuyrGtJ2b8hWYV5QtRyQ=');
+			expect(script.crossOrigin).toBe('anonymous');
+			expect(script.referrerPolicy).toBe('no-referrer');
+			await loading;
+		});
+
+		it('should pass request resource attributes to the stylesheet loader', async () => {
+			mockFetch.mockResolvedValue(new Response('body { color: rgb(4, 5, 6); }', { headers: { 'Content-Type': ContentType.CSS } }));
+
+			const link = await transportr.getStylesheet('/style.css', { elementAttributes: { nonce: 'request-nonce', referrerPolicy: 'no-referrer' } });
+
+			expect(link).toBeInstanceOf(HTMLLinkElement);
+			expect(link!.nonce).toBe('request-nonce');
+			expect(link!.referrerPolicy).toBe('no-referrer');
+			link!.dispose();
+			expect(link!.isConnected).toBe(false);
+		});
+
+		it('should settle a resource loader when the request is aborted after the response arrives', async () => {
+			const controller = new AbortController();
+			const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), (character) => character.charCodeAt(0));
+			mockFetch.mockResolvedValue(new Response(png, { headers: { 'Content-Type': ContentType.PNG } }));
+			URL.createObjectURL = vi.fn((blob: Blob) => {
+				controller.abort();
+				return originalCreateObjectURL.call(URL, blob);
+			});
+
+			await expect(transportr.getImage('/image.png', { signal: controller.signal })).rejects.toMatchObject({ cause: { name: 'AbortError' } });
 		});
 	});
 

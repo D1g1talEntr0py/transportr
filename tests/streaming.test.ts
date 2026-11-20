@@ -4,17 +4,18 @@ import { HttpError } from '../src/http-error.js';
 import type { ServerSentEvent } from '../src/@types/index.js';
 
 /**
- * Creates a ReadableStream from an array of string chunks, simulating a streaming response.
+ * Creates a ReadableStream from string or byte chunks, simulating a streaming response.
  * @param chunks The string chunks to stream.
  * @returns A ReadableStream of Uint8Array.
  */
-const createStream = (chunks: string[]): ReadableStream<Uint8Array> => {
+const createStream = (chunks: Array<string | Uint8Array>): ReadableStream<Uint8Array> => {
 	const encoder = new TextEncoder();
 	let index = 0;
 	return new ReadableStream({
 		pull(controller) {
 			if (index < chunks.length) {
-				controller.enqueue(encoder.encode(chunks[index]!));
+				const chunk = chunks[index]!;
+				controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk);
 				index++;
 			} else {
 				controller.close();
@@ -23,13 +24,33 @@ const createStream = (chunks: string[]): ReadableStream<Uint8Array> => {
 	});
 };
 
+const createTrackedStream = (chunks: Array<string | Uint8Array>, closeAfterChunks = true): { stream: ReadableStream<Uint8Array>; cancel: ReturnType<typeof vi.fn> } => {
+	const encoder = new TextEncoder();
+	let index = 0;
+	const cancel = vi.fn();
+	const stream = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			if (index < chunks.length) {
+				const chunk = chunks[index]!;
+				controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk);
+				index++;
+			} else if (closeAfterChunks) {
+				controller.close();
+			}
+		},
+		cancel
+	});
+
+	return { stream, cancel };
+};
+
 /**
  * Creates a mock Response with a streaming body.
- * @param chunks The string chunks.
+ * @param chunks The response chunks.
  * @param headers Optional headers.
  * @returns A Response object.
  */
-const createStreamingResponse = (chunks: string[], headers: Record<string, string> = {}): Response => {
+const createStreamingResponse = (chunks: Array<string | Uint8Array>, headers: Record<string, string> = {}): Response => {
 	return new Response(createStream(chunks), {
 		status: 200,
 		statusText: 'OK',
@@ -50,6 +71,45 @@ describe('Streaming Features', () => {
 	});
 
 	describe('getEventStream (SSE)', () => {
+		it('should keep ownership until an abandoned stream is cancelled', async () => {
+			let bodyCancelled = false;
+			vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(new ReadableStream({
+				cancel() { bodyCancelled = true }
+			}), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+			const transportr = new Transportr('https://api.example.com');
+			const complete = vi.fn();
+			const registration = Transportr.register(Transportr.RequestEvent.COMPLETE, complete);
+
+			try {
+				await transportr.getEventStream('/stream');
+				expect(complete).not.toHaveBeenCalled();
+				Transportr.abortAll();
+				await vi.waitFor(() => expect(bodyCancelled).toBe(true));
+				expect(complete).not.toHaveBeenCalled();
+			} finally {
+				Transportr.unregister(registration);
+			}
+		});
+
+		it('should release a never-iterated stream when explicitly disposed', async () => {
+			let bodyCancelled = false;
+			vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(new ReadableStream({ cancel() { bodyCancelled = true } }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+			const transportr = new Transportr('https://api.example.com');
+			const stream = await transportr.getEventStream('/stream');
+			const allComplete = vi.fn();
+			transportr.register(Transportr.RequestEvent.ALL_COMPLETE, allComplete);
+
+			stream.dispose();
+			stream.dispose();
+			await vi.waitFor(() => expect(bodyCancelled).toBe(true));
+
+			// The disposed operation must no longer count as in flight.
+			vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } }));
+			await transportr.get('/next');
+			expect(allComplete).toHaveBeenCalledOnce();
+		});
+
+
 		it('should parse a single SSE event', async () => {
 			const transportr = new Transportr('https://api.example.com');
 			mockFetch.mockResolvedValueOnce(createStreamingResponse([
@@ -162,10 +222,9 @@ describe('Streaming Features', () => {
 				events.push(event);
 			}
 
-			expect(events).toHaveLength(2);
-			expect(events[0]!.event).toBe('ping');
-			expect(events[1]!.event).toBe('update');
-			expect(events[1]!.data).toBe('new value');
+			expect(events).toHaveLength(1);
+			expect(events[0]!.event).toBe('update');
+			expect(events[0]!.data).toBe('new value');
 		});
 
 		it('should strip single leading space from field values', async () => {
@@ -319,6 +378,115 @@ describe('Streaming Features', () => {
 		});
 	});
 
+	describe('SSE record limits (INC-04)', () => {
+		it('should use a custom record limit and reject non-empty records at zero', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse(['data: hello\n\n']));
+			const stream = await transportr.getEventStream('/events', { maxStreamRecordBytes: 10 });
+			await expect(async () => {
+				for await (const _item of stream) { /* consume */ }
+			}).rejects.toThrow(/exceeds maximum limit of 10 bytes/);
+
+			mockFetch.mockResolvedValueOnce(createStreamingResponse(['data: x\n\n']));
+			const zeroStream = await transportr.getEventStream('/events', { maxStreamRecordBytes: 0 });
+			await expect(async () => {
+				for await (const _item of zeroStream) { /* consume */ }
+			}).rejects.toThrow(/exceeds maximum limit of 0 bytes/);
+		});
+
+		it('should reject invalid stream record limits', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			for (const value of [ -1, 1.5, Number.POSITIVE_INFINITY, Number.NaN, Number.MAX_SAFE_INTEGER + 1 ]) {
+				await expect(transportr.getEventStream('/events', { maxStreamRecordBytes: value })).rejects.toThrow(/maxStreamRecordBytes must be a finite non-negative safe integer/);
+			}
+		});
+
+		it('should bound a terminated event by total encoded bytes, not leftover input', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const data = 'x'.repeat(1024 * 1024);
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([`data: ${data}\n\n`]));
+
+			const stream = await transportr.getEventStream('/events');
+			await expect(async () => {
+				for await (const _item of stream) { /* consume */ }
+			}).rejects.toThrow(/exceeds maximum limit/);
+		});
+
+		it('should bound an event assembled from many short lines and comments', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const lines = Array.from({ length: 150000 }, () => 'data:x').join('\n');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([`${lines}\n\n`]));
+
+			const stream = await transportr.getEventStream('/events');
+			await expect(async () => {
+				for await (const _item of stream) { /* consume */ }
+			}).rejects.toThrow(/exceeds maximum limit/);
+		});
+
+		it('should cancel an oversized SSE reader once', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const tracked = createTrackedStream([`data: ${'x'.repeat(1024 * 1024)}\n\n`], false);
+			mockFetch.mockResolvedValueOnce(new Response(tracked.stream, { headers: { 'content-type': 'text/event-stream' } }));
+
+			const stream = await transportr.getEventStream('/events');
+			await expect(async () => {
+				for await (const _item of stream) { /* consume */ }
+			}).rejects.toThrow(/exceeds maximum limit/);
+			expect(tracked.cancel).toHaveBeenCalledOnce();
+		});
+	});
+
+	describe('NDJSON byte limits (INC-04)', () => {
+		it('should accept an exact custom byte limit across a multibyte boundary', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const record = JSON.stringify('é');
+			mockFetch.mockResolvedValueOnce(new Response(createStream([record]), { headers: { 'content-type': 'application/x-ndjson' } }));
+			const records = [];
+			for await (const item of await transportr.getJsonStream('/export', { maxStreamRecordBytes: new TextEncoder().encode(record).byteLength })) { records.push(item) }
+			expect(records).toEqual(['é']);
+		});
+
+		it('should accept an exact ASCII boundary for terminated and unterminated records', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const record = JSON.stringify('a'.repeat(1024 * 1024 - 2));
+			mockFetch.mockResolvedValueOnce(new Response(createStream([`${record}\n`]), { headers: { 'content-type': 'application/x-ndjson' } }));
+			const terminated = [];
+			for await (const item of await transportr.getJsonStream('/export')) { terminated.push(item) }
+			expect(terminated).toHaveLength(1);
+
+			mockFetch.mockResolvedValueOnce(new Response(createStream([record]), { headers: { 'content-type': 'application/x-ndjson' } }));
+			const unterminated = [];
+			for await (const item of await transportr.getJsonStream('/export')) { unterminated.push(item) }
+			expect(unterminated).toHaveLength(1);
+		});
+
+		it('should enforce multibyte byte limits and allow many short lines', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const oversized = JSON.stringify('é'.repeat(524288));
+			mockFetch.mockResolvedValueOnce(new Response(createStream([oversized]), { headers: { 'content-type': 'application/x-ndjson' } }));
+			await expect(async () => {
+				for await (const _item of await transportr.getJsonStream('/export')) { /* consume */ }
+			}).rejects.toThrow(/exceeds maximum limit/);
+
+			const lines = Array.from({ length: 10000 }, (_, index) => JSON.stringify({ index })).join('\n');
+			mockFetch.mockResolvedValueOnce(new Response(createStream([lines]), { headers: { 'content-type': 'application/x-ndjson' } }));
+			let count = 0;
+			for await (const _item of await transportr.getJsonStream('/export')) { count++ }
+			expect(count).toBe(10000);
+		});
+
+		it('should cancel an oversized NDJSON reader once before joining a giant chunk', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const tracked = createTrackedStream(['a'.repeat(1024 * 1024 + 1)], false);
+			mockFetch.mockResolvedValueOnce(new Response(tracked.stream, { headers: { 'content-type': 'application/x-ndjson' } }));
+
+			await expect(async () => {
+				for await (const _item of await transportr.getJsonStream('/export')) { /* consume */ }
+			}).rejects.toThrow(/exceeds maximum limit/);
+			expect(tracked.cancel).toHaveBeenCalledOnce();
+		});
+	});
+
 	describe('SSE edge cases', () => {
 		it('should handle field without colon (bare field name)', async () => {
 			const transportr = new Transportr('https://api.example.com');
@@ -332,6 +500,205 @@ describe('Streaming Features', () => {
 			expect(events).toHaveLength(1);
 			expect(events[0]!.event).toBe('');
 			expect(events[0]!.data).toBe('payload');
+		});
+
+		it('should parse CRLF terminated SSE events (STREAM-1)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				'event: test\r\ndata: crlf-data\r\nid: 101\r\nretry: 3000\r\n\r\n'
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toHaveLength(1);
+			expect(events[0]).toEqual({
+				event: 'test',
+				data: 'crlf-data',
+				id: '101',
+				retry: 3000
+			});
+		});
+
+		it('should ignore id with NUL byte and reset id with empty id field (STREAM-1)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				'id: valid-1\ndata: first\n\n',
+				'id: invalid\0null\ndata: second\n\n',
+				'id:\ndata: third\n\n'
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toHaveLength(3);
+			expect(events[0]!.id).toBe('valid-1');
+			expect(events[1]!.id).toBe('valid-1'); // persistent previous id because NUL was ignored
+			expect(events[2]!.id).toBe(''); // reset by empty id:
+		});
+
+		it('should parse only digit-only retry values (STREAM-1)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				'retry: 5000ms\ndata: one\n\n',
+				'retry: 2500\ndata: two\n\n'
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toHaveLength(2);
+			expect(events[0]!.retry).toBeUndefined(); // ignored invalid
+			expect(events[1]!.retry).toBe(2500);
+		});
+
+		it('should not carry retry into later events without a retry field', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				'retry: 2500\ndata: first\n\n',
+				'data: second\n\n'
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toEqual([
+				{ event: 'message', data: 'first', id: '', retry: 2500 },
+				{ event: 'message', data: 'second', id: '', retry: undefined }
+			]);
+		});
+
+		it('should not dispatch a data-less event block (STREAM-1)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				'event: ping\n\n'
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toHaveLength(0);
+		});
+
+		it.each(['\n', '\r\n', '\r'])('should parse %j line terminators (STREAM-1)', async (terminator) => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				`event: custom${terminator}data: value${terminator}${terminator}`
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toEqual([{ event: 'custom', data: 'value', id: '', retry: undefined }]);
+		});
+
+		it('should handle a CRLF split across chunks and a trailing CR (STREAM-1)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				'data: split\r',
+				'\ndata: trailing\r',
+				'\r'
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toEqual([{ event: 'message', data: 'split\ntrailing', id: '', retry: undefined }]);
+		});
+
+		it('should treat a CR at a chunk boundary as a line break when the next chunk is not LF', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([ 'data: first\r', new Uint8Array(0), 'data: second\n\n' ]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) { events.push(event) }
+
+			expect(events).toEqual([{ event: 'message', data: 'first\nsecond', id: '', retry: undefined }]);
+		});
+
+		it('should detect a double-newline delimiter split across chunks', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				'data: first\n',
+				'\ndata: second\n\n'
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toEqual([
+				{ event: 'message', data: 'first', id: '', retry: undefined },
+				{ event: 'message', data: 'second', id: '', retry: undefined }
+			]);
+		});
+
+		it('should ignore a BOM split across UTF-8 chunks (STREAM-1)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				new Uint8Array([0xef]), new Uint8Array([0xbb]), new Uint8Array([0xbf, ...new TextEncoder().encode('data: utf8\n\n')])
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toEqual([{ event: 'message', data: 'utf8', id: '', retry: undefined }]);
+		});
+
+		it('should distinguish an empty event type and empty data field (STREAM-1)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				'event:\ndata:\n\n'
+			]));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toEqual([{ event: '', data: '', id: '', retry: undefined }]);
+		});
+
+		it('should discard an incomplete data block at EOF per WHATWG (STREAM-1)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			mockFetch.mockResolvedValueOnce(createStreamingResponse(['data: complete\n\n', 'data: incomplete\n']));
+
+			const events: ServerSentEvent[] = [];
+			for await (const event of await transportr.getEventStream('/events')) {
+				events.push(event);
+			}
+
+			expect(events).toEqual([{ event: 'message', data: 'complete', id: '', retry: undefined }]);
+		});
+
+		it('should throw error when stream record exceeds 1 MB limit (STREAM-2)', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const oversizedChunk = 'a'.repeat(1024 * 1024 + 10);
+			mockFetch.mockResolvedValueOnce(createStreamingResponse([
+				`data: ${oversizedChunk}`
+			]));
+
+			const stream = await transportr.getEventStream('/events');
+			await expect(async () => {
+				for await (const _item of stream) { /* consume */ }
+			}).rejects.toThrow(/exceeds maximum limit/);
 		});
 
 		it('should skip empty default events', async () => {
@@ -384,6 +751,36 @@ describe('Streaming Features', () => {
 
 			expect(records).toHaveLength(1);
 			expect(records[0]!.a).toBe(1);
+		});
+
+		it('should reject malformed JSON and release a failed reader', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode('{"valid":true}\nnot-json\n'));
+					controller.close();
+				}
+			});
+			const response = new Response(body, { headers: { 'content-type': 'application/x-ndjson' } });
+			mockFetch.mockResolvedValueOnce(response);
+
+			const stream = await transportr.getJsonStream('/malformed');
+			await expect(async () => {
+				for await (const _record of stream) { /* consume */ }
+			}).rejects.toThrow(SyntaxError);
+			expect(body.locked).toBe(false);
+		});
+
+		it('should cancel the source when an active parsed stream iterator is closed', async () => {
+			const transportr = new Transportr('https://api.example.com');
+			const tracked = createTrackedStream([ '{"id":1}\n', '{"id":2}\n' ], false);
+			mockFetch.mockResolvedValueOnce(new Response(tracked.stream, { headers: { 'content-type': 'application/x-ndjson' } }));
+
+			const stream = await transportr.getJsonStream('/dispose');
+			const iterator = stream[Symbol.asyncIterator]();
+			await iterator.next();
+			await iterator.return?.();
+			await vi.waitFor(() => expect(tracked.cancel).toHaveBeenCalledOnce());
 		});
 	});
 

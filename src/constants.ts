@@ -8,7 +8,8 @@ const XSRF_COOKIE_NAME = 'XSRF-TOKEN';
 /** Default XSRF header name */
 const XSRF_HEADER_NAME = 'X-XSRF-TOKEN';
 
-const mediaTypes = {
+/** Media types with built-in response handlers. Distinct from the full public `ContentType` map in content-type.ts. */
+const DefaultContentType = {
 	PNG: 'image/png',
 	TEXT: 'text/plain',
 	JSON: 'application/json',
@@ -22,7 +23,7 @@ const mediaTypes = {
 } as const;
 
 const defaultCharset = { charset: 'utf-8' } as const;
-const defaultMediaType: MediaType = new MediaType(mediaTypes.JSON, defaultCharset);
+const defaultMediaType: MediaType = new MediaType(DefaultContentType.JSON, defaultCharset);
 const defaultOrigin: string = globalThis.location?.origin ?? 'http://localhost';
 
 /** Constant object for caching policies */
@@ -36,7 +37,7 @@ const RequestCachingPolicy = {
 } as const;
 
 /** Constant object for request events */
-export const RequestEvent = {
+const RequestEvent = {
 	CONFIGURED: 'configured',
 	SUCCESS: 'success',
 	ERROR: 'error',
@@ -58,9 +59,6 @@ const SignalErrors = {
 	ABORT: 'AbortError',
 	TIMEOUT: 'TimeoutError'
 } as const;
-
-/** Options for adding event listeners */
-const eventListenerOptions: AddEventListenerOptions = { once: true, passive: true };
 
 /**
  * Creates a new custom abort event.
@@ -98,5 +96,27 @@ const retryDelay: number = 300;
 /** Default backoff factor applied after each retry attempt */
 const retryBackoffFactor: number = 2;
 
-export { aborted, abortEvent, endsWithSlashRegEx, eventListenerOptions, internalServerError, mediaTypes, defaultMediaType, defaultOrigin, requestBodyMethods, RequestCachingPolicy, retryBackoffFactor, retryDelay, retryMethods, retryStatusCodes, SignalErrors, SignalEvents, timedOut, timeoutEvent, XSRF_COOKIE_NAME, XSRF_HEADER_NAME };
+export {
+	aborted,
+	abortEvent,
+	endsWithSlashRegEx,
+	internalServerError,
+	DefaultContentType,
+	defaultMediaType,
+	defaultOrigin,
+	requestBodyMethods,
+	RequestCachingPolicy,
+	retryBackoffFactor,
+	retryDelay,
+	retryMethods,
+	retryStatusCodes,
+	RequestEvent,
+	SignalErrors,
+	SignalEvents,
+	timedOut,
+	timeoutEvent,
+	XSRF_COOKIE_NAME,
+	XSRF_HEADER_NAME
+};
+export type DefaultContentType = (typeof DefaultContentType)[keyof typeof DefaultContentType];
 export type RequestEvent = (typeof RequestEvent)[keyof typeof RequestEvent];

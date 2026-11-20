@@ -35,4 +35,42 @@ describe('Global Event Handler', () => {
 
 		expect(handler).not.toHaveBeenCalled();
 	});
+
+	it('should not notify global handlers when global is false (API-6)', async () => {
+		const transportr = new Transportr(server.url);
+		const globalConfiguredHandler = vi.fn();
+		const globalSuccessHandler = vi.fn();
+		const globalErrorHandler = vi.fn();
+		const instanceConfiguredHandler = vi.fn();
+		const instanceSuccessHandler = vi.fn();
+		const instanceErrorHandler = vi.fn();
+
+		const reg1 = Transportr.register(Transportr.RequestEvent.CONFIGURED, globalConfiguredHandler);
+		const reg2 = Transportr.register(Transportr.RequestEvent.SUCCESS, globalSuccessHandler);
+		const reg3 = Transportr.register(Transportr.RequestEvent.ERROR, globalErrorHandler);
+
+		transportr.register(Transportr.RequestEvent.CONFIGURED, instanceConfiguredHandler);
+		transportr.register(Transportr.RequestEvent.SUCCESS, instanceSuccessHandler);
+		transportr.register(Transportr.RequestEvent.ERROR, instanceErrorHandler);
+
+		try {
+			// Successful request with global: false
+			await transportr.getJson('/json', { global: false });
+
+			expect(globalConfiguredHandler).not.toHaveBeenCalled();
+			expect(globalSuccessHandler).not.toHaveBeenCalled();
+			expect(instanceConfiguredHandler).toHaveBeenCalledTimes(1);
+			expect(instanceSuccessHandler).toHaveBeenCalledTimes(1);
+
+			// Failing request with global: false
+			await expect(transportr.getJson('/status/500', { global: false })).rejects.toThrow();
+
+			expect(globalErrorHandler).not.toHaveBeenCalled();
+			expect(instanceErrorHandler).toHaveBeenCalledTimes(1);
+		} finally {
+			Transportr.unregister(reg1);
+			Transportr.unregister(reg2);
+			Transportr.unregister(reg3);
+		}
+	});
 });

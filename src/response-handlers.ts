@@ -1,5 +1,10 @@
 import type { DOMPurify, Config as SanitizerOptions } from 'dompurify';
-import type { Json, ResponseHandler, SanitizationPreset, SanitizationPolicy, ServerSentEvent } from '@types';
+import type { DisposableStylesheet, Json, ResourceLoaderOptions, ResponseHandler, SanitizationPreset, SanitizationOptions, SanitizationConfiguration, ServerSentEvent } from '@types';
+
+type ByteAccumulator = {
+	chunks: Uint8Array<ArrayBufferLike>[];
+	byteLength: number;
+};
 
 const assertNever = (value: never): never => { throw new Error(`Unhandled sanitization preset: ${value}`) };
 
@@ -25,7 +30,14 @@ const defaultTemplateScriptTypes = [
 
 type PreservedScript = { attributes: Array<[name: string, value: string]>; content: string };
 
-const normalizeSanitizationPolicy = (policy: SanitizationPreset | SanitizationPolicy) => {
+type DomContext = {
+	window: Window & typeof globalThis;
+	document: Document;
+	DOMParser: typeof DOMParser;
+	NodeFilter: typeof NodeFilter;
+};
+
+const normalizeSanitizationOptions = (policy: SanitizationPreset | SanitizationOptions): SanitizationConfiguration => {
 	const allowStyles = typeof policy === 'string' ? false : policy.allowStyles === true;
 
 	return typeof policy === 'string' ?
@@ -35,13 +47,14 @@ const normalizeSanitizationPolicy = (policy: SanitizationPreset | SanitizationPo
 
 const normalizeScriptType = (type: string): string => type.trim().toLowerCase();
 
-const buildTemplateScriptTypeSet = (policy: Required<SanitizationPolicy>) => {
+const buildTemplateScriptTypeSet = (policy: SanitizationConfiguration) => {
 	const types = policy.preserveTemplateScripts ? [ ...defaultTemplateScriptTypes, ...policy.templateScriptTypes ] : policy.templateScriptTypes;
 
 	return new Set(types.map(normalizeScriptType).filter(Boolean));
 };
 
-const extractScriptsFromMarkup = (markup: string, shouldPreserve: (script: HTMLScriptElement) => boolean, placeholderPrefix: string): { markup: string, placeholders: Map<string, PreservedScript> } => {
+const extractScriptsFromMarkup = (context: DomContext, markup: string, shouldPreserve: (script: HTMLScriptElement) => boolean, placeholderPrefix: string): { markup: string, placeholders: Map<string, PreservedScript> } => {
+	const { document } = context;
 	const fragment = document.createRange().createContextualFragment(markup);
 	const scripts = Array.from(fragment.querySelectorAll('script'));
 
@@ -70,15 +83,16 @@ const extractScriptsFromMarkup = (markup: string, shouldPreserve: (script: HTMLS
 	return { markup: container.innerHTML, placeholders: preservedScripts };
 };
 
-const extractTemplateScriptsFromMarkup = (markup: string, allowedTemplateTypes: Set<string>): { markup: string, placeholders: Map<string, PreservedScript> } => {
+const extractTemplateScriptsFromMarkup = (context: DomContext, markup: string, allowedTemplateTypes: Set<string>): { markup: string, placeholders: Map<string, PreservedScript> } => {
 	if (allowedTemplateTypes.size === 0) { return { markup, placeholders: new Map() } }
 
-	return extractScriptsFromMarkup(markup, (script) => allowedTemplateTypes.has(normalizeScriptType(script.getAttribute('type') ?? '')), 'TEMPLATE_SCRIPT');
+	return extractScriptsFromMarkup(context, markup, (script) => allowedTemplateTypes.has(normalizeScriptType(script.getAttribute('type') ?? '')), 'TEMPLATE_SCRIPT');
 };
 
-const restoreTemplateScriptsInMarkup = (markup: string, placeholders: Map<string, PreservedScript>): string => {
+const restoreTemplateScriptsInMarkup = (context: DomContext, markup: string, placeholders: Map<string, PreservedScript>): string => {
 	if (placeholders.size === 0) { return markup }
 
+	const { document, NodeFilter } = context;
 	const container = document.createElement('div');
 	container.innerHTML = markup;
 
@@ -142,26 +156,33 @@ const restoreTemplateScriptsInMarkup = (markup: string, placeholders: Map<string
  * Unifies initialization state and provides typed access to resources.
  */
 class EnvironmentManager {
-	#domReady: Promise<void> | undefined;
-	#purifyReady: Promise<DOMPurify> | undefined;
+	#domReady: Promise<DomContext> | undefined;
 
 	/**
-	 * Ensures a DOM environment is available (document, DOMParser, DocumentFragment).
+	 * Ensures a private DOM environment is available (document, DOMParser, DocumentFragment).
 	 * In browser environments the DOM is already present and this resolves immediately.
-	 * In Node.js, jsdom is lazily imported and set up on first call.
-	 * @returns A Promise that resolves when the DOM environment is ready.
+	 * In Node.js, jsdom is lazily imported and kept private to this library.
+	 * @returns A Promise that resolves to the DOM context.
 	 */
-	domReady = (): Promise<void> => {
+	domReady = (): Promise<DomContext> => {
 		if (this.#domReady) { return this.#domReady }
 
 		const isDOMAvailable = typeof document !== 'undefined' && typeof DOMParser !== 'undefined' && typeof DocumentFragment !== 'undefined';
 
-		return this.#domReady = isDOMAvailable ? Promise.resolve() : import(/* @vite-ignore */ 'jsdom').then(({ JSDOM }) => {
+		return this.#domReady = isDOMAvailable ? Promise.resolve({
+			window,
+			document,
+			DOMParser,
+			NodeFilter
+		}) : import(/* @vite-ignore */ 'jsdom').then(({ JSDOM }) => {
 			const { window } = new JSDOM('<!DOCTYPE html><html><head></head><body></body></html>', { url: 'http://localhost' });
 
-			globalThis.window = window as unknown as Window & typeof globalThis;
-
-			Object.assign(globalThis, { document: window.document, DOMParser: window.DOMParser, DocumentFragment: window.DocumentFragment });
+			return {
+				window: window as unknown as Window & typeof globalThis,
+				document: window.document,
+				DOMParser: window.DOMParser,
+				NodeFilter: window.NodeFilter
+			};
 		}).catch(() => {
 			this.#domReady = undefined;
 			throw new Error('jsdom is required for HTML/XML/DOM features in Node.js environments. Install it with: npm install jsdom');
@@ -169,24 +190,17 @@ class EnvironmentManager {
 	};
 
 	/**
-	 * Ensures a DOM environment and DOMPurify instance are available.
+	 * Creates an owned DOMPurify instance for the private DOM context.
 	 * @returns A Promise that resolves to the DOMPurify instance.
 	 */
-	getSanitizer = (): Promise<DOMPurify> => {
-		if (this.#purifyReady) { return this.#purifyReady }
+	getSanitizer = async (): Promise<DOMPurify> => {
+		const context = await this.domReady();
+		const { default: createDOMPurify } = await import('dompurify');
 
-		const purifyReady = (async () => {
-			await this.domReady();
-			const { default: purify } = await import('dompurify');
-
-			return purify;
-		})();
-
-		return this.#purifyReady = purifyReady.catch((e) => {
-			this.#purifyReady = undefined;
-			throw e;
-		});
+		return createDOMPurify(context.window);
 	};
+
+	getContext = (): Promise<DomContext> => this.domReady();
 }
 
 const env = new EnvironmentManager();
@@ -235,7 +249,7 @@ const collectXmlNamespaces = (markup: string): string[] => {
  * @param markup The source markup, used to discover the namespaces it declares.
  * @returns DOMPurify options for an XML document.
  */
-const getXmlSanitizerOptions = (policy: Required<SanitizationPolicy>, markup: string): SanitizerOptions => {
+const getXmlSanitizerOptions = (policy: SanitizationConfiguration, markup: string): SanitizerOptions => {
 	const forbiddenTags = new Set(unsafeXmlTags);
 	if (policy.allowScripts) { forbiddenTags.delete('script') }
 	if (policy.allowStyles) { forbiddenTags.delete('link') }
@@ -259,7 +273,7 @@ const getXmlSanitizerOptions = (policy: Required<SanitizationPolicy>, markup: st
  * @param policy The resolved sanitization policy.
  * @returns DOMPurify options, or undefined to use DOMPurify defaults.
  */
-const getSanitizerOptionsForPreset = (policy: Required<SanitizationPolicy>): SanitizerOptions | undefined => {
+const getSanitizerOptionsForPreset = (policy: SanitizationConfiguration): SanitizerOptions | undefined => {
 	let baseOptions: SanitizerOptions | undefined;
 	switch (policy.preset) {
 		case 'bypass': case 'strict': baseOptions = undefined; break;
@@ -353,8 +367,8 @@ const sanitizeWithAllowedAttributes = (sanitizer: DOMPurify, markup: string, san
  * @param mimeType The MIME type the sanitized markup will be parsed as.
  * @returns Sanitized (or raw) markup as a string.
  */
-const sanitizeMarkupForPreset = async (markup: string, policy: SanitizationPreset | SanitizationPolicy, mimeType: DOMParserSupportedType = 'text/html'): Promise<string> => {
-	const resolvedPolicy = normalizeSanitizationPolicy(policy);
+const sanitizeMarkupForPreset = async (markup: string, policy: SanitizationPreset | SanitizationOptions, mimeType: DOMParserSupportedType = 'text/html'): Promise<string> => {
+	const resolvedPolicy = normalizeSanitizationOptions(policy);
 	if (resolvedPolicy.preset === 'bypass') { return markup }
 
 	const isXml = xmlMimeTypes.has(mimeType);
@@ -366,19 +380,16 @@ const sanitizeMarkupForPreset = async (markup: string, policy: SanitizationPrese
 	// A prolog is only valid at the very start of a document; DOMPurify wraps its input, which would
 	// make the markup malformed and sanitize to nothing.
 	const sourceMarkup = isXml ? markup.replace(xmlProlog, '') : markup;
-	const sanitizer = await env.getSanitizer();
-	sanitizer.clearConfig();
+
+	const [ context, sanitizer ] = await Promise.all([ env.getContext(), env.getSanitizer() ]);
 
 	// ADD_TAGS already allows every <script> natively, so there's nothing left to extract/restore here.
 	if (resolvedPolicy.allowScripts) { return finalizeXmlNamespace(sanitizeWithAllowedAttributes(sanitizer, sourceMarkup, sanitizerOptions, true, resolvedPolicy.allowStyles), isXml, markup) }
 
-	const { markup: extractedMarkup, placeholders } = extractTemplateScriptsFromMarkup(sourceMarkup, buildTemplateScriptTypeSet(resolvedPolicy));
-	const sanitized = resolvedPolicy.allowStyles ?
-		sanitizeWithAllowedAttributes(sanitizer, extractedMarkup, sanitizerOptions, false, true) :
-		sanitizer.sanitize(extractedMarkup, sanitizerOptions);
-	const sanitizedMarkup = typeof sanitized === 'string' ? sanitized : String(sanitized);
+	const { markup: extractedMarkup, placeholders } = extractTemplateScriptsFromMarkup(context, sourceMarkup, buildTemplateScriptTypeSet(resolvedPolicy));
+	const sanitized = resolvedPolicy.allowStyles ? sanitizeWithAllowedAttributes(sanitizer, extractedMarkup, sanitizerOptions, false, true) : sanitizer.sanitize(extractedMarkup, sanitizerOptions);
 
-	return finalizeXmlNamespace(restoreTemplateScriptsInMarkup(sanitizedMarkup, placeholders), isXml, markup);
+	return finalizeXmlNamespace(restoreTemplateScriptsInMarkup(context, typeof sanitized === 'string' ? sanitized : String(sanitized), placeholders), isXml, markup);
 };
 
 /**
@@ -402,12 +413,12 @@ const finalizeXmlNamespace = (sanitizedMarkup: string, isXml: boolean, sourceMar
 	* @param policy The sanitization policy.
  * @returns A parsed document.
  */
-const parseDocumentWithPreset = async (response: Response, mimeType: DOMParserSupportedType, policy: SanitizationPreset | SanitizationPolicy): Promise<Document> => {
-	await env.domReady();
+const parseDocumentWithPreset = async (response: Response, mimeType: DOMParserSupportedType, policy: SanitizationPreset | SanitizationOptions): Promise<Document> => {
+	const context = await env.getContext();
 
 	const markup = await sanitizeMarkupForPreset(await response.text(), policy, mimeType);
 
-	return new DOMParser().parseFromString(markup, mimeType);
+	return new context.DOMParser().parseFromString(markup, mimeType);
 };
 
 /**
@@ -416,30 +427,83 @@ const parseDocumentWithPreset = async (response: Response, mimeType: DOMParserSu
 	* @param policy The sanitization policy.
  * @returns A parsed fragment.
  */
-const parseFragmentWithPreset = async (response: Response, policy: SanitizationPreset | SanitizationPolicy): Promise<DocumentFragment> => {
-	await env.domReady();
+const parseFragmentWithPreset = async (response: Response, policy: SanitizationPreset | SanitizationOptions): Promise<DocumentFragment> => {
+	const context = await env.getContext();
 
 	const markup = await sanitizeMarkupForPreset(await response.text(), policy);
 
-	return document.createRange().createContextualFragment(markup);
+	return context.document.createRange().createContextualFragment(markup);
 };
+
+const unsupportedResourceLoader = (name: string): Error => new Error(`${name} loading is only supported in a browser environment`);
+
+const abortError = (): DOMException => new DOMException('The resource loader was aborted', 'AbortError');
 
 /**
  * Creates an object URL from the response blob, constructs a Promise with the given executor,
  * and ensures the URL is revoked after the promise settles.
  * @param response The response to create the object URL from.
- * @param executor A function receiving the object URL, resolve, and reject callbacks.
+ * @param loaderName The name used in the unsupported-environment error.
+ * @param options Optional abort and trusted resource attributes.
+ * @param executor A function receiving the private DOM context, object URL, settlement callback, and cleanup registration callback.
  * @returns A Promise that resolves to the value produced by the executor.
  */
-const withObjectURL = async <T>(response: Response, executor: (objectURL: string, resolve: (value: T) => void, reject: (reason?: unknown) => void) => void): Promise<T> => {
-	await env.domReady();
+const withObjectURL = async <T>(response: Response, loaderName: string, options: ResourceLoaderOptions | undefined, executor: (context: DomContext, objectURL: string, settle: (callback: () => T, reason?: unknown, retainObjectURL?: boolean) => void, registerCleanup: (cleanup: VoidFunction) => void) => void): Promise<T> => {
+	const context = await env.getContext();
+	const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined' && window === context.window && document === context.document;
+
+	if (!isBrowser) { throw unsupportedResourceLoader(loaderName) }
+
+	if (options?.signal?.aborted) { throw abortError() }
 
 	const objectURL = URL.createObjectURL(await response.blob());
+	let settled = false;
+	let retainObjectURL = false;
+	let abortListener: (VoidFunction) | undefined;
+	let cleanup: (VoidFunction) | undefined;
+
 	try {
 		// Awaited so the URL is not revoked while the browser is still loading it.
-		return await new Promise<T>((res, rej) => executor(objectURL, res, rej));
+		return await new Promise<T>((resolve, reject) => {
+			const settle = (callback: () => T, reason?: unknown, shouldRetainObjectURL = false): void => {
+				if (settled) { return }
+
+				settled = true;
+				retainObjectURL = reason === undefined && shouldRetainObjectURL;
+
+				if (reason !== undefined) {
+					cleanup?.();
+					reject(reason instanceof Error || reason instanceof DOMException ? reason : new Error('Resource loader failed', { cause: reason }));
+
+					return;
+				}
+
+				resolve(callback());
+			};
+
+			abortListener = () => {
+				cleanup?.();
+				settle(() => undefined as T, abortError());
+			};
+
+			options?.signal?.addEventListener('abort', abortListener, { once: true });
+
+			if (options?.signal?.aborted) {
+				abortListener();
+
+				return;
+			}
+
+			try {
+				executor(context, objectURL, settle, (ownedCleanup) => { cleanup = ownedCleanup });
+			} catch (cause) {
+				settle(() => undefined as T, cause instanceof Error ? cause : new Error(String(cause)));
+			}
+		});
 	} finally {
-		URL.revokeObjectURL(objectURL);
+		if (abortListener) { options?.signal?.removeEventListener('abort', abortListener) }
+
+		if (!retainObjectURL) { URL.revokeObjectURL(objectURL) }
 	}
 };
 
@@ -458,23 +522,34 @@ const handleText: ResponseHandler<string> = (response) => response.text();
  * Only use with fully trusted content sources. No sanitization is applied to script content.
  * Consider using a Content Security Policy (CSP) nonce for additional protection.
  * @param response The response object from the fetch request.
+ * @param options Optional abort signal and CSP resource attributes.
  * @returns A Promise that resolves to void
  */
-const handleScript: ResponseHandler<void> = (response) => {
-	return withObjectURL(response, (objectURL, resolve, reject) => {
+const handleScript: ResponseHandler<void> = (response, options) => {
+	return withObjectURL(response, 'Script', options, ({ document }, objectURL, settle, registerCleanup) => {
 		const script = Object.assign(document.createElement('script'), { src: objectURL, type: 'text/javascript', async: true });
 
-		/** Resolve the promise once the script has loaded. */
-		script.onload = () => {
-			document.head.removeChild(script);
-			resolve();
+		if (options?.nonce) { script.setAttribute('nonce', options.nonce) }
+
+		if (options?.integrity) { script.integrity = options.integrity }
+
+		if (options?.crossOrigin !== undefined) { script.crossOrigin = options.crossOrigin }
+
+		if (options?.referrerPolicy !== undefined) { script.referrerPolicy = options.referrerPolicy }
+
+		const cleanup = (): void => {
+			script.onload = null;
+			script.onerror = null;
+			try { (script.parentNode ?? document.head).removeChild(script) } catch { /* already detached */ }
 		};
 
-		/** Reject the promise if the script fails to load. */
-		script.onerror = () => {
-			document.head.removeChild(script);
-			reject(new Error('Script failed to load'));
-		};
+		registerCleanup(cleanup);
+
+		// Resolve the promise once the script has loaded.
+		script.onload = () => settle(() => { cleanup(); return undefined });
+
+		// Reject the promise if the script fails to load.
+		script.onerror = () => settle(() => { cleanup(); return undefined }, new Error('Script failed to load'));
 
 		document.head.appendChild(script);
 	});
@@ -484,30 +559,80 @@ const handleScript: ResponseHandler<void> = (response) => {
  * Handles a CSS response by appending it to the Document HTMLHeadElement.
  * Only available in browser environments with DOM support.
  * @param response The response object from the fetch request.
- * @returns A Promise that resolves to void
+ * @param options Optional abort signal and CSP resource attributes.
+ * @returns A Promise that resolves to the applied stylesheet, removable via its `dispose()` method
  */
-const handleCss: ResponseHandler<void> = (response) => {
-	return withObjectURL(response, (objectURL, resolve, reject) => {
+const handleCss: ResponseHandler<DisposableStylesheet> = (response, options) => {
+	return withObjectURL(response, 'Stylesheet', options, ({ document }, objectURL, settle, registerCleanup) => {
 		const link = Object.assign(document.createElement('link'), { href: objectURL, type: 'text/css', rel: 'stylesheet' });
 
-		link.onload = () => resolve();
+		if (options?.nonce) { link.setAttribute('nonce', options.nonce) }
 
-		/** Remove the link element and reject the promise if the stylesheet fails to load. */
-		link.onerror = () => {
-			document.head.removeChild(link);
-			reject(new Error('Stylesheet load failed'));
+		if (options?.integrity) { link.integrity = options.integrity }
+
+		if (options?.crossOrigin !== undefined) { link.crossOrigin = options.crossOrigin }
+
+		if (options?.referrerPolicy !== undefined) { link.referrerPolicy = options.referrerPolicy }
+
+		const cleanup = (): void => {
+			link.onload = null;
+			link.onerror = null;
+			try { (link.parentNode ?? document.head).removeChild(link) } catch { /* already detached */ }
 		};
+
+		registerCleanup(cleanup);
+
+		link.onload = () => settle(() => {
+			link.onload = null;
+			link.onerror = null;
+			let disposed = false;
+			const dispose = (): void => {
+				if (disposed) { return }
+
+				disposed = true;
+				disposeStylesheet(link, objectURL);
+			};
+
+			return Object.defineProperty(link, 'dispose', { value: dispose }) as DisposableStylesheet;
+		}, undefined, true);
+
+		// Remove the link element and reject the promise if the stylesheet fails to load.
+		link.onerror = () => settle(() => {
+			cleanup();
+
+			return link as DisposableStylesheet;
+		}, new Error('Stylesheet load failed'));
 
 		document.head.appendChild(link);
 	});
 };
 
 /**
+ * Removes a stylesheet previously applied by {@link handleCss} and revokes its retained object URL.
+ * @param stylesheet The stylesheet link element to remove.
+ * @param objectURL The object URL backing the stylesheet.
+ */
+const disposeStylesheet = (stylesheet: HTMLLinkElement, objectURL: string): void => {
+	stylesheet.onload = null;
+	stylesheet.onerror = null;
+
+	try { (stylesheet.parentNode ?? stylesheet.ownerDocument?.head)?.removeChild(stylesheet) } catch { /* already detached */ }
+
+	URL.revokeObjectURL(objectURL);
+};
+
+/**
  * Handles a JSON response.
  * @param response The response object from the fetch request.
- * @returns A Promise that resolves to a JsonObject
+ * @returns A Promise that resolves to a JsonObject or undefined for empty/no-content responses.
  */
-const handleJson: ResponseHandler<Json> = (response) => response.json() as Promise<Json>;
+const handleJson: ResponseHandler<Json | undefined> = async (response) => {
+	if (response.status === 204 || response.status === 205) { return undefined }
+
+	const text = await response.text();
+
+	return !text || text.trim().length === 0 ? undefined : JSON.parse(text) as Json;
+};
 
 /**
  * Handles a Blob response.
@@ -519,15 +644,33 @@ const handleBlob: ResponseHandler<Blob> = (response) => response.blob();
 /**
  * Handles an image response by creating an object URL and returning an HTMLImageElement.
  * The object URL is revoked once the image is loaded to prevent memory leaks.
- * Works in both browser and Node.js (via JSDOM) environments.
+ * Only available in a browser environment; Node.js loaders reject promptly.
  * @param response The response object from the fetch request.
+ * @param options Optional abort signal and trusted resource attributes.
  * @returns A Promise that resolves to an HTMLImageElement
  */
-const handleImage: ResponseHandler<HTMLImageElement> = (response) => withObjectURL(response, (objectURL, resolve, reject) => {
-	const img = new Image();
+const handleImage: ResponseHandler<HTMLImageElement> = (response, options) => withObjectURL(response, 'Image', options, ({ window }, objectURL, settle, registerCleanup) => {
+	const img = new window.Image();
 
-	img.onload = () => resolve(img);
-	img.onerror = () => reject(new Error('Image failed to load'));
+	if (options?.crossOrigin !== undefined) { img.crossOrigin = options.crossOrigin }
+
+	if (options?.referrerPolicy !== undefined) { img.referrerPolicy = options.referrerPolicy }
+
+	const cleanup = (): void => {
+		img.onload = null;
+		img.onerror = null;
+	};
+
+	const processImage = () => {
+		cleanup();
+
+		return img;
+	};
+
+	registerCleanup(cleanup);
+
+	img.onload = () => settle(processImage);
+	img.onerror = () => settle(processImage, new Error('Image failed to load'));
 
 	img.src = objectURL;
 });
@@ -591,9 +734,7 @@ const handleHtmlFragment: ResponseHandler<DocumentFragment> = async (response) =
  * @returns A Promise that resolves to a DocumentFragment
  */
 const handleHtmlFragmentBypass: ResponseHandler<DocumentFragment> = async (response) => {
-	await env.domReady();
-
-	return document.createRange().createContextualFragment(await response.text());
+	return (await env.getContext()).document.createRange().createContextualFragment(await response.text());
 };
 
 /**
@@ -601,8 +742,9 @@ const handleHtmlFragmentBypass: ResponseHandler<DocumentFragment> = async (respo
 	* @param policy The sanitization policy.
  * @returns A response handler for HTML documents.
  */
-const getHtmlHandlerForPreset = (policy: SanitizationPreset | SanitizationPolicy): ResponseHandler<Document> => {
-	const resolvedPolicy = normalizeSanitizationPolicy(policy);
+const getHtmlHandlerForPreset = (policy: SanitizationPreset | SanitizationOptions): ResponseHandler<Document> => {
+	const resolvedPolicy = normalizeSanitizationOptions(policy);
+
 	if (resolvedPolicy.preset === 'strict' && !resolvedPolicy.allowScripts && !resolvedPolicy.allowStyles && buildTemplateScriptTypeSet(resolvedPolicy).size === 0) { return handleHtml }
 
 	return async (response) => parseDocumentWithPreset(response, 'text/html', resolvedPolicy);
@@ -613,8 +755,9 @@ const getHtmlHandlerForPreset = (policy: SanitizationPreset | SanitizationPolicy
 	* @param policy The sanitization policy.
  * @returns A response handler for XML documents.
  */
-const getXmlHandlerForPreset = (policy: SanitizationPreset | SanitizationPolicy): ResponseHandler<Document> => {
-	const resolvedPolicy = normalizeSanitizationPolicy(policy);
+const getXmlHandlerForPreset = (policy: SanitizationPreset | SanitizationOptions): ResponseHandler<Document> => {
+	const resolvedPolicy = normalizeSanitizationOptions(policy);
+
 	if (resolvedPolicy.preset === 'strict' && !resolvedPolicy.allowScripts && !resolvedPolicy.allowStyles && buildTemplateScriptTypeSet(resolvedPolicy).size === 0) { return handleXml }
 
 	return async (response) => parseDocumentWithPreset(response, 'application/xml', resolvedPolicy);
@@ -625,139 +768,278 @@ const getXmlHandlerForPreset = (policy: SanitizationPreset | SanitizationPolicy)
 	* @param policy The sanitization policy.
  * @returns A response handler for HTML fragments.
  */
-const getHtmlFragmentHandlerForPreset = (policy: SanitizationPreset | SanitizationPolicy): ResponseHandler<DocumentFragment> => {
-	const resolvedPolicy = normalizeSanitizationPolicy(policy);
+const getHtmlFragmentHandlerForPreset = (policy: SanitizationPreset | SanitizationOptions): ResponseHandler<DocumentFragment> => {
+	const resolvedPolicy = normalizeSanitizationOptions(policy);
+
 	if (resolvedPolicy.preset === 'strict' && !resolvedPolicy.allowScripts && !resolvedPolicy.allowStyles && buildTemplateScriptTypeSet(resolvedPolicy).size === 0) { return handleHtmlFragment }
+
 	if (resolvedPolicy.preset === 'bypass') { return handleHtmlFragmentBypass }
 
 	return async (response) => parseFragmentWithPreset(response, resolvedPolicy);
 };
 
+const streamRecordLimitError = (maxRecordSize: number): Error => new Error(`Stream record size exceeds maximum limit of ${maxRecordSize} bytes`);
+
+const appendBytes = (buffer: ByteAccumulator, value: Uint8Array<ArrayBufferLike>, maxRecordSize: number): void => {
+	if (buffer.byteLength + value.byteLength > maxRecordSize) { throw streamRecordLimitError(maxRecordSize) }
+
+	if (value.byteLength === 0) { return }
+
+	buffer.chunks.push(value);
+	buffer.byteLength += value.byteLength;
+};
+
+const takeBytes = (buffer: ByteAccumulator): Uint8Array<ArrayBufferLike> => {
+	if (buffer.chunks.length === 0) { return new Uint8Array(0) }
+
+	if (buffer.chunks.length === 1) {
+		const [chunk] = buffer.chunks;
+		buffer.chunks = [];
+		buffer.byteLength = 0;
+
+		return chunk!;
+	}
+
+	const result = new Uint8Array(buffer.byteLength);
+	let offset = 0;
+
+	for (const chunk of buffer.chunks) {
+		result.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+
+	buffer.chunks = [];
+	buffer.byteLength = 0;
+
+	return result;
+};
+
+const findBytes = (value: Uint8Array, needle: Uint8Array, start: number): number => {
+	outer: for (let index = start; index <= value.length - needle.length; index++) {
+		for (let offset = 0; offset < needle.length; offset++) {
+			if (value[index + offset] !== needle[offset]) { continue outer }
+		}
+
+		return index;
+	}
+
+	return -1;
+};
+
 /**
- * Reads delimited segments from a ReadableStream, yielding each segment as a string.
- * Handles buffering, decoding, and automatic reader cancellation on early exit or error.
- * @param body The ReadableStream to read from.
- * @param delimiter The delimiter string that separates segments.
- * @param flushRemaining Whether to yield remaining buffered content when the stream ends.
- * @yields {string} Each delimited segment as a raw string.
+ * Reads newline, CR, and CRLF terminated lines without decoding incomplete UTF-8 input.
+ * @param body The stream to read.
+ * @param maxLineSize Maximum allowed byte length for an incomplete line.
+ * @yields {{ line: string; byteLength: number }} Lines and their encoded byte lengths, including terminators.
  */
-async function* readDelimited(body: ReadableStream<Uint8Array>, delimiter: string, flushRemaining: boolean): AsyncGenerator<string> {
+async function* readLines(body: ReadableStream<Uint8Array>, maxLineSize: number): AsyncGenerator<{ line: string; byteLength: number }> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
-	const delimLength = delimiter.length;
-	let buffer = '';
-	let cursor = 0;
+	const buffer: ByteAccumulator = { chunks: [], byteLength: 0 };
+	let pendingCR = false;
 
 	try {
 		for (;;) {
-			let index: number;
-			while ((index = buffer.indexOf(delimiter, cursor)) !== -1) {
-				yield buffer.slice(cursor, index);
-				cursor = index + delimLength;
-			}
-
-			// Compact the buffer when the unread region is small relative to the consumed prefix.
-			if (cursor > 0 && cursor >= buffer.length - cursor) {
-				buffer = cursor < buffer.length ? buffer.slice(cursor) : '';
-				cursor = 0;
-			}
-
 			const { done, value } = await reader.read();
+			if (done) {
+				if (pendingCR) {
+					const line = takeBytes(buffer);
+					yield { line: decoder.decode(line), byteLength: line.byteLength + 1 };
+					pendingCR = false;
+				}
+				if (buffer.byteLength > 0) {
+					const line = takeBytes(buffer);
+					yield { line: decoder.decode(line), byteLength: line.byteLength };
+				}
+				break;
+			}
 
-			if (done) { break }
+			let offset = 0;
+			if (pendingCR) {
+				pendingCR = false;
+				if (value[0] === 10) {
+					const line = takeBytes(buffer);
+					yield { line: decoder.decode(line), byteLength: line.byteLength + 2 };
+					offset = 1;
+				} else {
+					const line = takeBytes(buffer);
+					yield { line: decoder.decode(line), byteLength: line.byteLength + 1 };
+				}
+			}
 
-			buffer += decoder.decode(value, { stream: true });
-		}
+			while (offset < value.length) {
+				let terminator = -1;
+				for (let index = offset; index < value.length; index++) {
+					if (value[index] === 10 || value[index] === 13) { terminator = index; break }
+				}
 
-		if (flushRemaining) {
-			const remaining = ((cursor < buffer.length ? buffer.slice(cursor) : '') + decoder.decode()).trim();
-			if (remaining) { yield remaining }
+				if (terminator === -1) {
+					appendBytes(buffer, value.subarray(offset), maxLineSize);
+					break;
+				}
+
+				appendBytes(buffer, value.subarray(offset, terminator), maxLineSize);
+				const isCR = value[terminator] === 13;
+
+				if (isCR && terminator + 1 === value.length) {
+					pendingCR = true;
+					offset = value.length;
+					continue;
+				}
+
+				const isCRLF = isCR && value[terminator + 1] === 10;
+				const line = takeBytes(buffer);
+				yield { line: decoder.decode(line), byteLength: line.byteLength + (isCRLF ? 2 : 1) };
+				offset = terminator + (isCRLF ? 2 : 1);
+			}
 		}
 	} finally {
-		await reader.cancel();
+		try { await reader.cancel() } catch { /* ignore */ } finally { reader.releaseLock() }
 	}
 }
 
 /**
- * Parses a raw SSE event block into a ServerSentEvent object.
- * Follows the EventStream specification for field parsing (event, data, id, retry).
- * @param rawEvent The raw event text (lines separated by \n, without the trailing \n\n delimiter).
- * @returns A parsed ServerSentEvent, or undefined for empty dispatch events.
+ * Reads delimited segments from a ReadableStream, yielding each segment as a string.
+ * Handles buffering, UTF-8 decoding, byte-based record bounds, and reader cancellation.
+ * @param body The ReadableStream to read from.
+ * @param delimiter The delimiter string that separates segments.
+ * @param flushRemaining Whether to yield remaining buffered content when the stream ends.
+ * @param maxRecordSize Maximum allowed byte length for a single delimited record. Defaults to 1 MB.
+ * @yields {string} Each delimited segment as a raw string.
  */
-const parseServerSentEvent = (rawEvent: string): ServerSentEvent | undefined => {
-	let event = 'message';
-	let id = '';
-	let retry: number | undefined;
-	// Lazy data accumulation: most SSE events contain exactly one `data:` line, so avoid the array allocation in that case.
-	let firstData: string | undefined;
-	let extraData: string[] | undefined;
+async function* readDelimited(body: ReadableStream<Uint8Array>, delimiter: string, flushRemaining: boolean, maxRecordSize = 1024 * 1024): AsyncGenerator<string> {
+	if (delimiter.length === 0) { throw new Error('Delimiter must not be empty') }
 
-	const lines = rawEvent.split('\n');
-	for (let i = 0, line, length = lines.length; i < length; i++) {
-		line = lines[i]!;
+	const reader = body.getReader();
+	const decoder = new TextDecoder();
+	const delimiterBytes = new TextEncoder().encode(delimiter);
+	let pending: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
 
-		// comment line
-		if (line.charCodeAt(0) === 58) { continue }
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
 
-		const colonIndex = line.indexOf(':');
-		let field: string;
-		let value: string;
-		if (colonIndex === -1) {
-			field = line;
-			value = '';
-		} else {
-			field = line.slice(0, colonIndex);
-			// strip single leading space after colon per spec
-			value = line.charCodeAt(colonIndex + 1) === 32	? line.slice(colonIndex + 2)	: line.slice(colonIndex + 1);
-		}
+			if (done) { break }
 
-		switch (field) {
-			case 'event': {
-				event = value;
-				break;
+			const combined: Uint8Array<ArrayBufferLike> = pending.length === 0 ? value : new Uint8Array(pending.length + value.length);
+
+			if (combined !== value) {
+				combined.set(pending, 0);
+				combined.set(value, pending.length);
 			}
-			case 'data': {
-				if (firstData === undefined) {
-					firstData = value;
-				} else {
-					(extraData ??= []).push(value);
+
+			let cursor = 0;
+			while (cursor <= combined.length - delimiterBytes.length) {
+				const index = findBytes(combined, delimiterBytes, cursor);
+				if (index === -1) {
+					if (combined.length - cursor > maxRecordSize) { throw streamRecordLimitError(maxRecordSize) }
+
+					break;
 				}
-				break;
+
+				const record = combined.subarray(cursor, index);
+
+				if (record.byteLength > maxRecordSize) { throw streamRecordLimitError(maxRecordSize) }
+
+				yield decoder.decode(record);
+				cursor = index + delimiterBytes.length;
 			}
-			case 'id': {
-				id = value;
-				break;
-			}
-			case 'retry': {
-				const n = parseInt(value, 10);
-				if (!isNaN(n)) { retry = n }
-				break;
-			}
+
+			pending = combined.subarray(cursor);
+			if (pending.length > maxRecordSize) { throw streamRecordLimitError(maxRecordSize) }
 		}
+
+		if (flushRemaining && pending.length > 0) {
+			const remaining = decoder.decode(pending).trim();
+			if (remaining) { yield remaining }
+		}
+	} finally {
+		try { await reader.cancel() } catch { /* ignore */ } finally { reader.releaseLock() }
 	}
-
-	if (firstData === undefined && event === 'message') { return undefined }
-
-	const data = extraData === undefined ? (firstData ?? '') : `${firstData}\n${extraData.join('\n')}`;
-
-	return { event, data, id, retry };
-};
+}
 
 /**
  * Parses a text/event-stream response into an AsyncIterable of ServerSentEvent objects.
- * Follows the EventStream specification for field parsing (event, data, id, retry).
- * The returned iterable respects abort signals — iteration ends when the stream closes or is aborted.
+ * Follows the WHATWG EventSource / Server-Sent Events specification:
+ * - Supports CRLF (\r\n), LF (\n), and CR (\r) line terminators.
+ * - Parses event, data, id, and retry fields.
+ * - Strips single leading space after colon separator.
+ * - Handles multi-line data fields joined with \n.
+ * - Ignores id fields containing U+0000 (NUL); empty id resets lastEventId to ''.
+ * - Validates retry field to strictly decimal ASCII digits.
+ * - Discards an incomplete event (no terminating blank line) at end of stream.
+ * - Enforces the configured byte bound per event to prevent memory denial-of-service.
+ * - The returned iterable respects abort signals — iteration ends when the stream closes or is aborted.
  * @param response The response object from the fetch request.
+ * @param options Optional stream limits.
  * @returns An AsyncIterable of parsed ServerSentEvent objects.
  */
-const handleEventStream = (response: Response): AsyncIterable<ServerSentEvent> => ({
+const handleEventStream = (response: Response, options: { maxRecordBytes?: number } = {}): AsyncIterable<ServerSentEvent> => ({
 	/** @yields {ServerSentEvent} Parsed ServerSentEvent objects from the stream. */
 	async *[Symbol.asyncIterator]() {
-		for await (const rawEvent of readDelimited(response.body!, '\n\n', false)) {
-			if (!rawEvent) { continue }
-			const sse = parseServerSentEvent(rawEvent);
-			if (sse) { yield sse }
+		const body = response.body;
+
+		if (!body) { return }
+
+		const maxRecordSize = options.maxRecordBytes ?? 1024 * 1024;
+		let eventType = 'message';
+		let dataBuffer = '';
+		let hasData = false;
+		let lastEventId = '';
+		let retry: number | undefined;
+		let eventByteLength = 0;
+		const dispatchEvent = (): ServerSentEvent | undefined => {
+			const event = hasData ? { event: eventType, data: dataBuffer, id: lastEventId, retry } : undefined;
+			dataBuffer = '';
+			hasData = false;
+			eventType = 'message';
+			retry = undefined;
+			eventByteLength = 0;
+
+			return event;
+		};
+		const processLine = (line: string): ServerSentEvent | undefined => {
+			if (line.length === 0) { return dispatchEvent() }
+
+			if (line.charCodeAt(0) === 58) { return undefined }
+
+			const colonIndex = line.indexOf(':');
+			const field = colonIndex === -1 ? line : line.slice(0, colonIndex);
+			const value = colonIndex === -1 ? '' : line.charCodeAt(colonIndex + 1) === 32 ? line.slice(colonIndex + 2) : line.slice(colonIndex + 1);
+
+			switch (field) {
+				case 'event': {
+					eventType = value;
+					break;
+				}
+				case 'data': {
+					dataBuffer += hasData ? `\n${value}` : value;
+					hasData = true;
+					break;
+				}
+				case 'id': {
+					if (!value.includes('\0')) { lastEventId = value }
+					break;
+				}
+				case 'retry': {
+					if (/^[0-9]+$/.test(value)) { retry = Number(value) }
+					break;
+				}
+			}
+
+			return undefined;
+		};
+
+		for await (const { line, byteLength } of readLines(body, maxRecordSize)) {
+			eventByteLength += byteLength;
+
+			if (eventByteLength > maxRecordSize) { throw streamRecordLimitError(maxRecordSize) }
+
+			const event = processLine(line);
+
+			if (event) { yield event }
 		}
+		// Per WHATWG, an event not terminated by a blank line before EOF is discarded.
 	}
 });
 
@@ -766,12 +1048,13 @@ const handleEventStream = (response: Response): AsyncIterable<ServerSentEvent> =
  * Each line of the response is parsed as an independent JSON object.
  * The returned iterable respects abort signals — iteration ends when the stream closes or is aborted.
  * @param response The response object from the fetch request.
+ * @param options Optional stream limits.
  * @returns An AsyncIterable of parsed JSON values.
  */
-const handleNdjsonStream = <T = Json>(response: Response): AsyncIterable<T> => ({
+const handleNdjsonStream = <T = Json>(response: Response, options: { maxRecordBytes?: number } = {}): AsyncIterable<T> => ({
 	/** @yields {T} Parsed JSON values from the NDJSON stream. */
 	async *[Symbol.asyncIterator]() {
-		for await (const line of readDelimited(response.body!, '\n', true)) {
+		for await (const line of readDelimited(response.body!, '\n', true, options.maxRecordBytes ?? 1024 * 1024)) {
 			const trimmed = line.trim();
 			if (trimmed) { yield JSON.parse(trimmed) as T }
 		}

@@ -10,7 +10,7 @@ type Json = JsonPrimitive | JsonObject | JsonArray;
 type JsonString<T = unknown> = string & { source: T };
 
 /** The expected response body types returned from a fetch handler. */
-type ResponseBody = Json | Document | DocumentFragment | HTMLImageElement | Blob | ArrayBuffer | FormData | string | ReadableStream<Uint8Array> | void | null;
+type ResponseBody = Json | Document | DocumentFragment | HTMLImageElement | HTMLLinkElement | Blob | ArrayBuffer | FormData | string | ReadableStream<Uint8Array> | void | null;
 
 /** A parsed Server-Sent Event per the EventStream specification. */
 type ServerSentEvent = {
@@ -25,7 +25,7 @@ type ServerSentEvent = {
 };
 
 /** Progress information for download/upload tracking. */
-type DownloadProgress = {
+type TransferStatus = {
 	/** Number of bytes transferred so far. */
 	loaded: number;
 	/** Total number of bytes, or null if unknown (no Content-Length). */
@@ -33,6 +33,8 @@ type DownloadProgress = {
 	/** Percentage complete (0–100), or null if total is unknown. */
 	percentage: number | null;
 };
+
+type ProgressEventHandler = (progress: TransferStatus) => void;
 
 /** Result tuple for error-as-value handling. Success: [true, data]. Error: [false, E]. */
 type Result<T, E = Error> = [true, T] | [false, E];
@@ -55,9 +57,9 @@ type RetryInfo = {
 
 /** Timing information for a request lifecycle. */
 type RequestTiming = {
-	/** Timestamp when the request started (ms since epoch). */
+	/** Monotonic timestamp from performance.now() when the request started (ms). */
 	start: number;
-	/** Timestamp when the response was received (ms since epoch). */
+	/** Monotonic timestamp from performance.now() when the response was received (ms). */
 	end: number;
 	/** Total duration in milliseconds. */
 	duration: number;
@@ -76,4 +78,4 @@ type HttpErrorOptions = {
 	timing?: RequestTiming;
 };
 
-export type { Json, JsonPrimitive, JsonArray, JsonObject, JsonValue, JsonString, ResponseBody, RequestTiming, HttpErrorOptions, ServerSentEvent, DownloadProgress, Result, RetryInfo };
+export type { Json, JsonPrimitive, JsonArray, JsonObject, JsonValue, JsonString, ResponseBody, RequestTiming, HttpErrorOptions, ServerSentEvent, TransferStatus, ProgressEventHandler, Result, RetryInfo };

@@ -185,4 +185,40 @@ Transportr.abortAll();
 
 expect(abortSpy.mock.calls.length - callsBefore).toBe(0);
 }, 30000);
+
+it('should remove signal controller from Set when beforeRequest hook throws (LIFE-2)', async () => {
+const abortSpy = vi.spyOn(AbortController.prototype, 'abort');
+
+try {
+	await transportr.get('/1', {
+		hooks: {
+			beforeRequest: [() => { throw new Error('Hook failure') }]
+		}
+	});
+} catch {
+	// Expected hook error
+}
+
+abortSpy.mockClear();
+
+const callsBefore = abortSpy.mock.calls.length;
+Transportr.abortAll();
+
+expect(abortSpy.mock.calls.length - callsBefore).toBe(0);
+});
+
+it('should clean up when a configured subscriber throws (LIFE-2)', async () => {
+	const abortSpy = vi.spyOn(AbortController.prototype, 'abort');
+	const registration = Transportr.register(Transportr.RequestEvent.CONFIGURED, () => { throw new Error('subscriber failure') });
+
+	try {
+		await transportr.get('/1').catch(() => undefined);
+	} finally {
+		Transportr.unregister(registration);
+	}
+
+	abortSpy.mockClear();
+	Transportr.abortAll();
+	expect(abortSpy).not.toHaveBeenCalled();
+});
 });

@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { Transportr } from '../src/transportr.js';
+import { describe, it, expect, expectTypeOf, vi, beforeEach, afterEach } from 'vitest';
+import { isHttpError, Transportr } from '../src/transportr.js';
 import { HttpError } from '../src/http-error.js';
+import type { Json, RequestEventDataMap, RequestOptions, Result } from '../src/@types/index.js';
 
 describe('Result Tuple (unwrap: false)', () => {
 	const mockFetch = vi.fn();
@@ -12,6 +13,26 @@ describe('Result Tuple (unwrap: false)', () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		Transportr.unregisterAll();
+	});
+
+	it('preserves request-scoped unwrap return types', async () => {
+		const transportr = new Transportr('https://api.example.com');
+		mockFetch.mockImplementation(() => Promise.resolve(new Response('{"ok":true}', { headers: { 'content-type': 'application/json' } })));
+
+		const result = transportr.getJson('/test', { unwrap: false });
+		const unwrapped = transportr.getJson('/test');
+		const dynamic = transportr.getJson('/test', { unwrap: Boolean(Date.now()) });
+
+		expectTypeOf(result).toEqualTypeOf<Promise<Result<Json | undefined>>>();
+		expectTypeOf(unwrapped).toEqualTypeOf<Promise<Json | undefined>>();
+		expectTypeOf(dynamic).toEqualTypeOf<Promise<Json | undefined | Result<Json | undefined>>>();
+		expectTypeOf<NonNullable<ConstructorParameters<typeof Transportr>[1]>['unwrap']>().toEqualTypeOf<undefined>();
+		expectTypeOf<{ method: 'POST'; body: string }>().toExtend<RequestOptions>();
+		expectTypeOf<{ method: 'GET'; body: string }>().not.toExtend<RequestOptions>();
+		expectTypeOf<RequestEventDataMap['configured']['headers']>().toEqualTypeOf<Headers>();
+		expect(await result).toEqual([ true, { ok: true } ]);
+		expect(await unwrapped).toEqual({ ok: true });
+		await dynamic;
 	});
 
 	it('should return [true, data] on success', async () => {
@@ -39,7 +60,33 @@ describe('Result Tuple (unwrap: false)', () => {
 
 		expect(ok).toBe(false);
 		expect(result).toBeInstanceOf(HttpError);
-		expect((result as HttpError).statusCode).toBe(404);
+		expect(isHttpError(result)).toBe(true);
+		if (isHttpError(result)) { expect(result.statusCode).toBe(404) }
+	});
+
+	it('should return a single contextual failure when beforeError throws', async () => {
+		const transportr = new Transportr('https://api.example.com');
+		const beforeError = vi.fn(() => { throw new Error('hook failed') });
+		mockFetch.mockResolvedValueOnce(new Response('Bad Request', {
+			status: 400,
+			statusText: 'Bad Request'
+		}));
+
+		const [ok, result] = await transportr.get('/bad-request', {
+			retry: 2,
+			hooks: { beforeError: [ beforeError ] },
+			unwrap: false
+		});
+
+		expect(ok).toBe(false);
+		expect(result).toBeInstanceOf(HttpError);
+		expect(isHttpError(result)).toBe(true);
+		if (isHttpError(result)) {
+			expect(result.statusCode).toBe(400);
+			expect(result.cause).toBeInstanceOf(Error);
+		}
+		expect(beforeError).toHaveBeenCalledTimes(1);
+		expect(mockFetch).toHaveBeenCalledTimes(1);
 	});
 
 	it('should return [false, error] on network error', async () => {
@@ -82,20 +129,43 @@ describe('Result Tuple (unwrap: false)', () => {
 		expect(result).toEqual(responseBody);
 	});
 
-	it('should work with constructor-level unwrap: false', async () => {
-		const transportr = new Transportr('https://api.example.com', { unwrap: false });
+	it('should keep unwrap request-scoped', async () => {
+		const transportr = new Transportr('https://api.example.com');
 
 		mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), {
 			status: 200,
 			headers: { 'content-type': 'application/json' }
 		}));
 
-		const result = await transportr.getJson('/test');
+		const result = await transportr.getJson('/test', { unwrap: false });
 
 		expect(Array.isArray(result)).toBe(true);
 		const [ok, data] = result as [boolean, unknown];
 		expect(ok).toBe(true);
 		expect(data).toEqual({ ok: true });
+	});
+
+	it('should return configuration errors as ordinary errors', async () => {
+		const transportr = new Transportr('https://api.example.com');
+
+		const [ok, error] = await transportr.get('/test', { timeout: -1, unwrap: false });
+
+		expect(ok).toBe(false);
+		expect(error).toBeInstanceOf(RangeError);
+		expect(isHttpError(error)).toBe(false);
+	});
+
+	it('should return byte-limit configuration errors without invoking the transport', async () => {
+		const transportr = new Transportr('https://api.example.com');
+
+		const [bodyOk, bodyError] = await transportr.get('/test', { maxErrorBodyBytes: -1, unwrap: false });
+		const [streamOk, streamError] = await transportr.getJsonStream('/test', { maxStreamRecordBytes: -1, unwrap: false });
+
+		expect(bodyOk).toBe(false);
+		expect(bodyError).toBeInstanceOf(RangeError);
+		expect(streamOk).toBe(false);
+		expect(streamError).toBeInstanceOf(RangeError);
+		expect(mockFetch).not.toHaveBeenCalled();
 	});
 
 	it('should work with multiple sequential calls', async () => {
@@ -157,6 +227,22 @@ describe('Result Tuple (unwrap: false)', () => {
 
 		expect(ok).toBe(true);
 		expect(result).toBeInstanceOf(Response);
+	});
+
+	it('should release a raw Result response exactly once when disposed repeatedly', async () => {
+		const transportr = new Transportr('https://api.example.com');
+		const cancel = vi.fn();
+		const response = new Response(new ReadableStream({ cancel }), { status: 200 });
+		mockFetch.mockResolvedValueOnce(response);
+
+		const [ok, result] = await transportr.request('/resource', { unwrap: false });
+		if (!ok) { throw new Error('Expected a successful Result response') }
+
+		result.dispose();
+		result.dispose();
+		await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+		Transportr.abortAll();
+		expect(cancel).toHaveBeenCalledOnce();
 	});
 
 	it('should work with request() method on error', async () => {

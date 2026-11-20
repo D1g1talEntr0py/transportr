@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Transportr } from '../src/transportr.js';
-import type { DownloadProgress } from '../src/@types/index.js';
+import type { TransferStatus } from '../src/@types/index.js';
 
 describe('Download Progress', () => {
 	const mockFetch = vi.fn();
@@ -50,9 +50,9 @@ describe('Download Progress', () => {
 			}
 		}));
 
-		const progressUpdates: DownloadProgress[] = [];
+		const progressUpdates: TransferStatus[] = [];
 		await transportr.getJson('/data', {
-			onDownloadProgress: (progress: DownloadProgress) => progressUpdates.push({ ...progress })
+			onDownloadProgress: (progress: TransferStatus) => progressUpdates.push({ ...progress })
 		});
 
 		expect(progressUpdates.length).toBeGreaterThan(0);
@@ -63,7 +63,7 @@ describe('Download Progress', () => {
 		expect(last.percentage).toBe(100);
 	});
 
-	it('should report null percentage when content-length is missing', async () => {
+	it('should report an unknown total when content-length is missing', async () => {
 		const transportr = new Transportr('https://api.example.com');
 		const body = '{"data":"test"}';
 		const stream = createChunkedStream(body, 5);
@@ -74,9 +74,9 @@ describe('Download Progress', () => {
 			// No content-length
 		}));
 
-		const progressUpdates: DownloadProgress[] = [];
+		const progressUpdates: TransferStatus[] = [];
 		await transportr.getJson('/data', {
-			onDownloadProgress: (progress: DownloadProgress) => progressUpdates.push({ ...progress })
+			onDownloadProgress: (progress: TransferStatus) => progressUpdates.push({ ...progress })
 		});
 
 		expect(progressUpdates.length).toBeGreaterThan(0);
@@ -86,6 +86,122 @@ describe('Download Progress', () => {
 		}
 		const last = progressUpdates[progressUpdates.length - 1]!;
 		expect(last.loaded).toBe(new TextEncoder().encode(body).length);
+	});
+
+	it.each([ 'invalid', '-1', '1.5', '1e2' ])('should report an unknown total for invalid content-length %s', async (contentLength) => {
+		const transportr = new Transportr('https://api.example.com');
+		const progressUpdates: TransferStatus[] = [];
+		mockFetch.mockResolvedValueOnce(new Response('payload', {
+			status: 200,
+			headers: { 'content-type': 'text/plain', 'content-length': contentLength }
+		}));
+
+		const response = await transportr.request('/data', { onDownloadProgress: progress => progressUpdates.push({ ...progress }) });
+		await response.text();
+
+		expect(progressUpdates.at(-1)).toMatchObject({ total: null, percentage: null });
+	});
+
+	it.each([ 'gzip', 'br' ])('should report an unknown total for decoded %s bodies', async (encoding) => {
+		const transportr = new Transportr('https://api.example.com');
+		const progressUpdates: TransferStatus[] = [];
+		mockFetch.mockResolvedValueOnce(new Response('decoded payload', {
+			status: 200,
+			headers: { 'content-type': 'text/plain', 'content-encoding': encoding, 'content-length': '4' }
+		}));
+
+		const response = await transportr.request('/data', { onDownloadProgress: progress => progressUpdates.push({ ...progress }) });
+		await response.text();
+
+		expect(progressUpdates.at(-1)).toMatchObject({ loaded: 15, total: null, percentage: null });
+	});
+
+	it('should preserve response metadata and clone body semantics', async () => {
+		const transportr = new Transportr('https://api.example.com');
+		const source = new Response('response body', { status: 201, statusText: 'Created', headers: { 'content-length': '13' } });
+		Object.defineProperties(source, {
+			url: { value: 'https://cdn.example.com/resource' },
+			redirected: { value: true },
+			type: { value: 'cors' }
+		});
+		mockFetch.mockResolvedValueOnce(source);
+
+		const response = await transportr.request('/data', { onDownloadProgress: () => undefined });
+		const clone = response.clone();
+
+		expect(response.url).toBe(source.url);
+		expect(response.redirected).toBe(true);
+		expect(response.type).toBe('cors');
+		expect(response.status).toBe(201);
+		expect(response.statusText).toBe('Created');
+		expect(clone.url).toBe(source.url);
+		expect(clone.redirected).toBe(true);
+		expect(clone.type).toBe('cors');
+		expect(await response.text()).toBe('response body');
+		expect(await clone.text()).toBe('response body');
+	});
+
+	it('should not report a decoded total for redirected responses', async () => {
+		const transportr = new Transportr('https://api.example.com');
+		const progressUpdates: TransferStatus[] = [];
+		const source = new Response('redirected body', {
+			status: 200,
+			headers: { 'content-type': 'text/plain', 'content-length': '14' }
+		});
+		Object.defineProperty(source, 'redirected', { value: true });
+		mockFetch.mockResolvedValueOnce(source);
+
+		const response = await transportr.request('/data', { onDownloadProgress: progress => progressUpdates.push({ ...progress }) });
+		await response.text();
+
+		expect(progressUpdates.at(-1)).toMatchObject({ total: null, percentage: null });
+	});
+
+	it('should leave empty bodies untouched and emit no progress event', async () => {
+		const transportr = new Transportr('https://api.example.com');
+		const onProgress = vi.fn();
+		mockFetch.mockResolvedValueOnce(new Response(null, { status: 204, statusText: 'No Content' }));
+
+		const response = await transportr.request('/data', { onDownloadProgress: onProgress });
+
+		expect(response.status).toBe(204);
+		expect(await response.text()).toBe('');
+		expect(onProgress).not.toHaveBeenCalled();
+	});
+
+	it('should complete cleanly when the consumer cancels the wrapped body', async () => {
+		const transportr = new Transportr('https://api.example.com');
+		const upstreamCancel = vi.fn();
+		const stream = new ReadableStream<Uint8Array>({
+			pull(controller) { controller.enqueue(new Uint8Array([ 1, 2, 3 ])) },
+			cancel: upstreamCancel
+		});
+		mockFetch.mockResolvedValueOnce(new Response(stream, { status: 200 }));
+
+		const response = await transportr.request('/data', { onDownloadProgress: () => undefined });
+		const reader = response.body!.getReader();
+		await reader.read();
+		await reader.cancel();
+		await vi.waitFor(() => expect(upstreamCancel).toHaveBeenCalledOnce());
+	});
+
+	it('should allow an afterResponse clone to be consumed independently', async () => {
+		const transportr = new Transportr('https://api.example.com');
+		let cloneText: Promise<string> | undefined;
+		const progress: TransferStatus[] = [];
+		mockFetch.mockResolvedValueOnce(new Response('cloned body', {
+			status: 200,
+			headers: { 'content-type': 'text/plain', 'content-length': '11' }
+		}));
+
+		const response = await transportr.request('/clone', {
+			onDownloadProgress: update => progress.push({ ...update }),
+			hooks: { afterResponse: [value => { cloneText = value.clone().text(); return value }] }
+		});
+
+		expect(await response.text()).toBe('cloned body');
+		expect(await cloneText).toBe('cloned body');
+		expect(progress.at(-1)).toMatchObject({ loaded: 11, total: 11, percentage: 100 });
 	});
 
 	it('should show increasing loaded values', async () => {
@@ -101,9 +217,9 @@ describe('Download Progress', () => {
 			}
 		}));
 
-		const progressUpdates: DownloadProgress[] = [];
+		const progressUpdates: TransferStatus[] = [];
 		await transportr.get('/data', {
-			onDownloadProgress: (progress: DownloadProgress) => progressUpdates.push({ ...progress })
+			onDownloadProgress: (progress: TransferStatus) => progressUpdates.push({ ...progress })
 		});
 
 		// Each update should have a greater loaded than the previous

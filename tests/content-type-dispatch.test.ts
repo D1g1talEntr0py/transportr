@@ -80,4 +80,26 @@ describe('Content type handler dispatch (jsdom)', () => {
 
 		expect(handler).not.toHaveBeenCalled();
 	});
+
+	it('should not automatically execute JavaScript or inject CSS on generic get() (SEC-3)', async () => {
+		const createElementSpy = vi.spyOn(document, 'createElement');
+		respondWith('window.__injected = true;', 'text/javascript');
+
+		const result = await transportr.get('/script.js');
+		// Should return text or unexecuted string, without creating script element in DOM
+		expect(createElementSpy).not.toHaveBeenCalledWith('script');
+		expect(result).toBe('window.__injected = true;');
+	});
+
+	it('should return undefined without throwing SyntaxError for HTTP 204 No Content in getJson (API-2)', async () => {
+		vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204, statusText: 'No Content' }));
+
+		await expect(transportr.getJson('/empty')).resolves.toBeUndefined();
+	});
+
+	it('should return undefined without throwing SyntaxError for empty JSON 200 response (API-2)', async () => {
+		respondWith('', 'application/json');
+
+		await expect(transportr.getJson('/empty')).resolves.toBeUndefined();
+	});
 });

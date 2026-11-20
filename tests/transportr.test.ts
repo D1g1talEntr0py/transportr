@@ -341,7 +341,7 @@ describe('Transportr', () => {
 				});
 
 				// Execute the method
-				await transportr.getStylesheet('/test.css');
+				const stylesheet = await transportr.getStylesheet('/test.css');
 
 				// Verify the link was created and added
 				expect(document.createElement).toHaveBeenCalledWith('link');
@@ -350,8 +350,9 @@ describe('Transportr', () => {
 				expect(mockLink.type).toBe('text/css');
 				expect(mockLink.rel).toBe('stylesheet');
 
-				// Verify URL methods were called
+				// The loaded stylesheet owns its blob URL until explicitly disposed.
 				expect(global.URL.createObjectURL).toHaveBeenCalledWith(mockBlob);
+				stylesheet!.dispose();
 				expect(global.URL.revokeObjectURL).toHaveBeenCalled();
 			});
 
@@ -561,6 +562,55 @@ describe('Transportr', () => {
 					fetchSpy.mockRestore();
 				});
 			});
+
+			it('should resolve absolute and slashless paths without corrupting the base path', async () => {
+				const fetchedUrls: string[] = [];
+				vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+					fetchedUrls.push(String(input));
+					return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+				});
+
+				const transportr = new Transportr(baseUrl);
+				await transportr.get('test');
+				await transportr.get('https://other.example.test/resource');
+
+				expect(fetchedUrls).toEqual([
+					'https://api.example.test/artists/test',
+					'https://other.example.test/resource'
+				]);
+			});
+
+			it('should preserve repeated query keys in the request URL', async () => {
+				let fetchedUrl = '';
+				vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+					fetchedUrl = String(input);
+					return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+				});
+
+				const transportr = new Transportr(baseUrl);
+				await transportr.get('/test', { searchParams: new URLSearchParams('tag=one&tag=two') });
+
+				expect(new URL(fetchedUrl).searchParams.getAll('tag')).toEqual([ 'one', 'two' ]);
+			});
+
+			it('should let request search params replace instance defaults and path query keys', async () => {
+				const fetchedUrls: string[] = [];
+				vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+					fetchedUrls.push(String(input));
+					return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+				});
+
+				const transportr = new Transportr(baseUrl, { searchParams: { page: 1, tag: 'default', keep: 'yes' } });
+				await transportr.get('/test', { searchParams: { page: 2 } });
+				await transportr.get('/test', { searchParams: 'tag=one&tag=two' });
+				await transportr.get('/test?page=9', { searchParams: { page: 3 } });
+
+				const [ first, second, third ] = fetchedUrls.map(url => new URL(url).searchParams);
+				expect(first!.getAll('page')).toEqual([ '2' ]);
+				expect(first!.get('keep')).toBe('yes');
+				expect(second!.getAll('tag')).toEqual([ 'one', 'two' ]);
+				expect(third!.getAll('page')).toEqual([ '3' ]);
+			});
 		});
 
 		describe('mergeHeaders', () => {
@@ -691,7 +741,7 @@ describe('Transportr', () => {
 					return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
 				});
 				const transportr = new Transportr('http://example.com');
-				return transportr.get('/test', { searchParams: { a: '1', b: undefined, c: '3' } as any }).then(() => {
+				return transportr.get('/test', { searchParams: { a: '1', b: undefined, c: '3' } }).then(() => {
 					expect(capturedUrl?.searchParams.get('a')).toBe('1');
 					expect(capturedUrl?.searchParams.get('b')).toBeNull();
 					expect(capturedUrl?.searchParams.get('c')).toBe('3');
@@ -735,6 +785,7 @@ describe('Transportr', () => {
 
 				const abortController = new AbortController();
 				abortController.abort();
+				vi.spyOn(AbortSignal.prototype, 'dispatchEvent').mockReturnValue(true);
 
 				vi.spyOn(globalThis, 'fetch').mockRejectedValue(new DOMException('The user aborted a request.', 'AbortError'));
 
@@ -1544,7 +1595,7 @@ describe('Edge Cases', () => {
 		describe('Request deduplication', () => {
 			afterEach(() => { vi.restoreAllMocks() });
 
-			it('should deduplicate identical GET requests when dedupe is true', async () => {
+			it('should deduplicate identical GET requests when dedupe is true and credentials are explicitly omitted', async () => {
 			let fetchCount = 0;
 			vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
 				fetchCount++;
@@ -1554,14 +1605,114 @@ describe('Edge Cases', () => {
 
 			const transportr = new Transportr('http://example.com');
 			const [result1, result2] = await Promise.all([
-				transportr.get('/api/data', { dedupe: true }),
-				transportr.get('/api/data', { dedupe: true })
+				transportr.get('/api/data', { dedupe: true, credentials: 'omit' }),
+				transportr.get('/api/data', { dedupe: true, credentials: 'omit' })
 			]);
 
 			expect(fetchCount).toBe(1);
 			expect(result1).toEqual({ id: 1 });
 			expect(result2).toEqual({ id: 1 });
 		});
+
+			it('should NOT deduplicate GET requests when credentials could carry ambient cookies (default/same-origin/include)', async () => {
+				let fetchCount = 0;
+				vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+					fetchCount++;
+					await new Promise(resolve => setTimeout(resolve, 20));
+					return new Response('{"id":1}', { status: 200, headers: { 'content-type': 'application/json' } });
+				});
+
+				const transportr = new Transportr('http://example.com');
+				// No explicit credentials (Fetch defaults to 'same-origin', which can send ambient cookies
+				// invisible to Headers) and explicit 'include' must both bypass sharing.
+				await Promise.all([
+					transportr.get('/api/data', { dedupe: true }),
+					transportr.get('/api/data', { dedupe: true })
+				]);
+				await Promise.all([
+					transportr.get('/api/data', { dedupe: true, credentials: 'include' }),
+					transportr.get('/api/data', { dedupe: true, credentials: 'include' })
+				]);
+
+				expect(fetchCount).toBe(4);
+			});
+
+			it('should NOT deduplicate when a custom fetch transport is supplied', async () => {
+				let fetchCount = 0;
+				const customFetch = (async () => {
+					fetchCount++;
+					return new Response('{"id":1}', { status: 200, headers: { 'content-type': 'application/json' } });
+				}) as typeof fetch;
+
+				const transportr = new Transportr('http://example.com');
+				await Promise.all([
+					transportr.get('/api/data', { dedupe: true, credentials: 'omit', fetch: customFetch }),
+					transportr.get('/api/data', { dedupe: true, credentials: 'omit', fetch: customFetch })
+				]);
+
+				expect(fetchCount).toBe(2);
+			});
+
+			it('should not deduplicate requests carrying different cookie identity even though cookie is not a fixed allow-listed header', async () => {
+				let fetchCount = 0;
+				vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+					fetchCount++;
+					const cookie = new Headers(init?.headers).get('cookie');
+					await new Promise(resolve => setTimeout(resolve, 20));
+					return new Response(JSON.stringify({ cookie }), { status: 200, headers: { 'content-type': 'application/json' } });
+				});
+
+				const transportr = new Transportr('http://example.com');
+				const [result1, result2] = await Promise.all([
+					transportr.get<{ cookie: string }>('/api/data', { dedupe: true, credentials: 'omit', headers: { cookie: 'session=a' } }),
+					transportr.get<{ cookie: string }>('/api/data', { dedupe: true, credentials: 'omit', headers: { cookie: 'session=b' } })
+				]);
+
+				expect(fetchCount).toBe(2);
+				expect(result1?.cookie).toBe('session=a');
+				expect(result2?.cookie).toBe('session=b');
+			});
+
+			it('should not deduplicate different authenticated GET requests when dedupe is true', async () => {
+				let fetchCount = 0;
+				vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+					fetchCount++;
+					const auth = new Headers(init?.headers).get('authorization');
+					await new Promise(resolve => setTimeout(resolve, 25));
+					return new Response(JSON.stringify({ auth }), { status: 200, headers: { 'content-type': 'application/json' } });
+				});
+
+				const transportr = new Transportr('http://example.com');
+				const [result1, result2] = await Promise.all([
+					transportr.get<{ auth: string }>('/api/data', { dedupe: true, credentials: 'omit', headers: { authorization: 'Bearer first' } }),
+					transportr.get<{ auth: string }>('/api/data', { dedupe: true, credentials: 'omit', headers: { authorization: 'Bearer second' } })
+				]);
+
+				expect(fetchCount).toBe(2);
+				expect(result1?.auth).toBe('Bearer first');
+				expect(result2?.auth).toBe('Bearer second');
+			});
+
+			it('should not deduplicate requests with different cache, mode, redirect or cache directive headers', async () => {
+				let fetchCount = 0;
+				vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+					fetchCount++;
+					await new Promise(resolve => setTimeout(resolve, 20));
+					return new Response('{"id":1}', { status: 200, headers: { 'content-type': 'application/json' } });
+				});
+
+				const transportr = new Transportr('http://example.com');
+				const shared = { dedupe: true, credentials: 'omit' } as const;
+				await Promise.all([
+					transportr.get('/api/data', shared),
+					transportr.get('/api/data', { ...shared, cache: 'reload' }),
+					transportr.get('/api/data', { ...shared, mode: 'same-origin' }),
+					transportr.get('/api/data', { ...shared, redirect: 'manual' }),
+					transportr.get('/api/data', { ...shared, headers: { 'cache-control': 'no-cache' } })
+				]);
+
+				expect(fetchCount).toBe(5);
+			});
 
 			it('should not deduplicate when dedupe is false', async () => {
 				let fetchCount = 0;
@@ -1577,7 +1728,7 @@ describe('Edge Cases', () => {
 				expect(fetchCount).toBe(2);
 			});
 
-			it('should deduplicate identical HEAD requests when dedupe is true', async () => {
+			it('should deduplicate identical HEAD requests when dedupe is true and credentials are explicitly omitted', async () => {
 				let fetchCount = 0;
 				vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
 					fetchCount++;
@@ -1587,11 +1738,103 @@ describe('Edge Cases', () => {
 
 				const transportr = new Transportr('http://example.com');
 				await Promise.all([
-					transportr.head('/api/resource', { dedupe: true }),
-					transportr.head('/api/resource', { dedupe: true })
+					transportr.head('/api/resource', { dedupe: true, credentials: 'omit' }),
+					transportr.head('/api/resource', { dedupe: true, credentials: 'omit' })
 				]);
 
 				expect(fetchCount).toBe(1);
+			});
+
+			it('should give each dedupe consumer its own download progress wrapper', async () => {
+				const body = 'shared response body';
+				vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body, {
+					status: 200,
+					headers: { 'content-type': 'text/plain', 'content-length': String(body.length) }
+				}));
+				const firstProgress: number[] = [];
+				const secondProgress: number[] = [];
+				const transportr = new Transportr('http://example.com');
+
+				const [first, second] = await Promise.all([
+					transportr.request('/shared', { dedupe: true, credentials: 'omit', onDownloadProgress: progress => firstProgress.push(progress.loaded) }),
+					transportr.request('/shared', { dedupe: true, credentials: 'omit', onDownloadProgress: progress => secondProgress.push(progress.loaded) })
+				]);
+
+				expect(await first.text()).toBe(body);
+				expect(await second.text()).toBe(body);
+				expect(firstProgress).toEqual([ body.length ]);
+				expect(secondProgress).toEqual([ body.length ]);
+			});
+
+			describe('Dedupe consumer cancellation (BUG-02)', () => {
+				/** A mock fetch that respects the AbortSignal like real fetch: rejects with an AbortError if aborted before its delay elapses. */
+				const abortAwareFetch = (delayMs: number, onAbort?: VoidFunction): typeof fetch => vi.fn().mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => new Promise((resolve, reject) => {
+					const timer = setTimeout(() => resolve(new Response('{"id":1}', { status: 200, headers: { 'content-type': 'application/json' } })), delayMs);
+					init?.signal?.addEventListener('abort', () => {
+						clearTimeout(timer);
+						onAbort?.();
+						reject(init.signal!.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+					});
+				}));
+
+				it('should let a cancelled follower settle promptly without affecting the leader or other followers', async () => {
+					let fetchCount = 0;
+					vi.spyOn(globalThis, 'fetch').mockImplementation((...args) => { fetchCount++; return abortAwareFetch(50)(...args) });
+
+					const transportr = new Transportr('http://example.com');
+					const followerController = new AbortController();
+
+					const leader = transportr.get('/api/data', { dedupe: true, credentials: 'omit' });
+					const cancelledFollower = transportr.get('/api/data', { dedupe: true, credentials: 'omit', signal: followerController.signal });
+					const otherFollower = transportr.get('/api/data', { dedupe: true, credentials: 'omit' });
+
+					// Cancel only the middle follower, well before the shared fetch's 50ms delay elapses.
+					queueMicrotask(() => followerController.abort());
+
+					await expect(cancelledFollower).rejects.toMatchObject({ statusCode: 499 });
+					await expect(leader).resolves.toEqual({ id: 1 });
+					await expect(otherFollower).resolves.toEqual({ id: 1 });
+					expect(fetchCount).toBe(1);
+				});
+
+				it('should not fail other consumers when only the leader is cancelled', async () => {
+					let fetchCount = 0;
+					vi.spyOn(globalThis, 'fetch').mockImplementation((...args) => { fetchCount++; return abortAwareFetch(50)(...args) });
+
+					const transportr = new Transportr('http://example.com');
+					const leaderController = new AbortController();
+
+					const leader = transportr.get('/api/data', { dedupe: true, credentials: 'omit', signal: leaderController.signal });
+					const follower = transportr.get('/api/data', { dedupe: true, credentials: 'omit' });
+
+					queueMicrotask(() => leaderController.abort());
+
+					await expect(leader).rejects.toMatchObject({ statusCode: 499 });
+					// The follower is unaffected by the leader's cancellation and still receives the real response
+					// once the (uninterrupted) shared producer fetch completes on its own.
+					await expect(follower).resolves.toEqual({ id: 1 });
+					expect(fetchCount).toBe(1);
+				});
+
+				it('should abort the shared producer fetch once every consumer has cancelled', async () => {
+					let fetchCount = 0;
+					let producerAborted = false;
+					vi.spyOn(globalThis, 'fetch').mockImplementation((...args) => { fetchCount++; return abortAwareFetch(50, () => { producerAborted = true })(...args) });
+
+					const transportr = new Transportr('http://example.com');
+					const controllerA = new AbortController();
+					const controllerB = new AbortController();
+
+					const consumerA = transportr.get('/api/data', { dedupe: true, credentials: 'omit', signal: controllerA.signal });
+					const consumerB = transportr.get('/api/data', { dedupe: true, credentials: 'omit', signal: controllerB.signal });
+
+					queueMicrotask(() => { controllerA.abort(); controllerB.abort() });
+
+					await expect(consumerA).rejects.toMatchObject({ statusCode: 499 });
+					await expect(consumerB).rejects.toMatchObject({ statusCode: 499 });
+					expect(fetchCount).toBe(1);
+					expect(producerAborted).toBe(true);
+				});
 			});
 		});
 
@@ -1780,7 +2023,8 @@ describe('Edge Cases', () => {
 				return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
 			});
 
-			const transportr = new Transportr('http://example.com');
+			// Same-origin is decided against the actual page origin (location.origin), not an arbitrary configured base.
+			const transportr = new Transportr(location.origin);
 			await transportr.post('/data', { key: 'value' }, { xsrf: true });
 
 			expect(capturedHeaders?.get('X-XSRF-TOKEN')).toBe('abc123');
@@ -1795,10 +2039,28 @@ describe('Edge Cases', () => {
 				return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
 			});
 
-			const transportr = new Transportr('http://example.com');
+			const transportr = new Transportr(location.origin);
 			await transportr.post('/data', { key: 'value' }, { xsrf: { cookieName: 'MY-CSRF', headerName: 'X-MY-CSRF' } });
 
 			expect(capturedHeaders?.get('X-MY-CSRF')).toBe('token456');
+		});
+
+		it('should NOT send the page XSRF cookie to a same-path request whose configured instance base is a different origin (BUG-03)', async () => {
+			Object.defineProperty(document, 'cookie', { value: 'XSRF-TOKEN=leaked-token', writable: true, configurable: true });
+
+			let capturedHeaders: Headers | undefined;
+			vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+				capturedHeaders = init?.headers as Headers;
+				return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+			});
+
+			// The instance's own base URL is a *different* origin than the actual page (location.origin).
+			// Previously the instance base was accepted as an alternate same-origin signal, leaking the
+			// page's XSRF cookie to this foreign-base instance's own (relative) requests.
+			const transportr = new Transportr('http://foreign-base.example');
+			await transportr.post('/data', { key: 'value' }, { xsrf: true });
+
+			expect(capturedHeaders?.has('X-XSRF-TOKEN')).toBe(false);
 		});
 
 		it('should not set header when cookie is missing', async () => {
@@ -1814,6 +2076,62 @@ describe('Edge Cases', () => {
 			await transportr.post('/data', { key: 'value' }, { xsrf: true });
 
 			expect(capturedHeaders?.has('X-XSRF-TOKEN')).toBe(false);
+		});
+
+		it('should not send XSRF token to cross-origin destination URLs by default (SEC-2)', async () => {
+			Object.defineProperty(document, 'cookie', { value: 'XSRF-TOKEN=secret123', writable: true, configurable: true });
+
+			let capturedHeaders: Headers | undefined;
+			vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+				capturedHeaders = init?.headers as Headers;
+				return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+			});
+
+			const transportr = new Transportr('http://example.com');
+			// Requesting cross-origin domain
+			await transportr.get('http://other-domain.com/api', { xsrf: true });
+
+			expect(capturedHeaders?.has('X-XSRF-TOKEN')).toBe(false);
+		});
+
+		it('should send XSRF token to cross-origin when allowCrossOrigin is true (SEC-2)', async () => {
+			Object.defineProperty(document, 'cookie', { value: 'XSRF-TOKEN=secret123', writable: true, configurable: true });
+
+			let capturedHeaders: Headers | undefined;
+			vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+				capturedHeaders = init?.headers as Headers;
+				return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+			});
+
+			const transportr = new Transportr('http://example.com');
+			await transportr.get('http://other-domain.com/api', { xsrf: { allowCrossOrigin: true } });
+
+			expect(capturedHeaders?.get('X-XSRF-TOKEN')).toBe('secret123');
+		});
+
+		it('should not send XSRF token when credentials is omit (SEC-2)', async () => {
+			Object.defineProperty(document, 'cookie', { value: 'XSRF-TOKEN=secret123', writable: true, configurable: true });
+
+			let capturedHeaders: Headers | undefined;
+			vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+				capturedHeaders = init?.headers as Headers;
+				return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+			});
+
+			const transportr = new Transportr('http://example.com');
+			await transportr.get('/api', { xsrf: true, credentials: 'omit' });
+
+			expect(capturedHeaders?.has('X-XSRF-TOKEN')).toBe(false);
+		});
+
+		it('should use custom injected fetch when provided (fetch injection)', async () => {
+			const customFetch = vi.fn().mockResolvedValue(new Response('{"custom":true}', { status: 200, headers: { 'content-type': 'application/json' } }));
+
+			const transportr = new Transportr('http://example.com');
+			const result = await transportr.getJson('/api', { fetch: customFetch });
+
+			expect(customFetch).toHaveBeenCalledOnce();
+			expect(result).toEqual({ custom: true });
 		});
 	});
 

@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { Transportr } from '../src/transportr.js';
 import { HttpError } from '../src/http-error.js';
 import { ResponseStatus } from '../src/response-status.js';
+import type { RequestOptions } from '../src/@types/index.js';
 import { startTestServer, type TestServer } from './scripts/server.js';
 
 describe('Hooks', () => {
@@ -74,6 +75,33 @@ describe('Hooks', () => {
 			const data = await transportr.getJson('/json');
 			expect(data).toHaveProperty('id');
 		});
+
+		it('should fetch the URL mutated by beforeRequest and preserve hook option changes', async () => {
+			const controller = new AbortController();
+			const transportr = new Transportr(apiBaseUrl);
+			transportr.addHooks({
+				beforeRequest: [(options, url) => {
+					url.pathname = '/echo';
+					url.searchParams.set('hook', 'yes');
+					return {
+						...options,
+						body: 'hook-body',
+						headers: { 'x-hook': 'yes' },
+						signal: controller.signal
+					} as RequestOptions;
+				}]
+			});
+
+			const response = await transportr.post('/ignored', 'original-body', {
+				hooks: { beforeRequest: [] },
+				headers: { 'x-original': 'kept' }
+			}) as unknown as { pathname: string, query: Record<string, string>, headers: Record<string, string>, body: string };
+
+			expect(response.pathname).toBe('/echo');
+			expect(response.query).toEqual({ hook: 'yes' });
+			expect(response.headers['x-hook']).toBe('yes');
+			expect(response.body).toBe('hook-body');
+		});
 	});
 
 	describe('afterResponse', () => {
@@ -131,9 +159,37 @@ describe('Hooks', () => {
 
 			await expect(transportr.getJson('/json')).resolves.toEqual({ replaced: true });
 		});
+
+		it('should cancel the body of a response replaced by a hook', async () => {
+			let bodyCancelled = false;
+			const original = new Response(new ReadableStream({ cancel() { bodyCancelled = true } }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+			vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(original);
+			const transportr = new Transportr(apiBaseUrl);
+			transportr.addHooks({ afterResponse: [() => new Response('{"replaced":true}', { headers: { 'content-type': 'application/json' } })] });
+
+			await expect(transportr.getJson('/json')).resolves.toEqual({ replaced: true });
+			expect(bodyCancelled).toBe(true);
+		});
 	});
 
 	describe('beforeError', () => {
+		it('should preserve HTTP context when a beforeError hook throws', async () => {
+			const beforeError = vi.fn(() => { throw new Error('hook failed') });
+			const transportr = new Transportr(apiBaseUrl);
+			transportr.addHooks({ beforeError: [ beforeError ] });
+
+			const error = await transportr.getJson('/status/400', { retry: 2 }).catch((cause: unknown) => cause);
+
+			expect(error).toBeInstanceOf(HttpError);
+			expect((error as HttpError).statusCode).toBe(400);
+			expect((error as HttpError).url?.href).toBe(`${apiBaseUrl}/status/400`);
+			expect((error as HttpError).cause).toBeInstanceOf(Error);
+			expect(beforeError).toHaveBeenCalledTimes(1);
+		});
+
 		it('should run global beforeError hooks on HTTP errors', async () => {
 			const hook = vi.fn();
 			Transportr.addHooks({ beforeError: [hook] });
@@ -254,6 +310,41 @@ describe('Hooks', () => {
 			await transportr.getJson('/json');
 
 			expect(hook).toHaveBeenCalledTimes(0);
+		});
+	});
+
+	describe('hook parity across raw request and options (API-1)', () => {
+		it('should run beforeRequest and afterResponse hooks on request()', async () => {
+			const beforeHook = vi.fn();
+			const afterHook = vi.fn();
+
+			const transportr = new Transportr(apiBaseUrl);
+			const response = await transportr.request('/json', {
+				hooks: {
+					beforeRequest: [beforeHook],
+					afterResponse: [afterHook]
+				}
+			});
+
+			expect(beforeHook).toHaveBeenCalledTimes(1);
+			expect(afterHook).toHaveBeenCalledTimes(1);
+			expect(response.status).toBe(200);
+		});
+
+		it('should run beforeRequest and afterResponse hooks on options()', async () => {
+			const beforeHook = vi.fn();
+			const afterHook = vi.fn();
+
+			const transportr = new Transportr(apiBaseUrl);
+			await transportr.options('/echo', {
+				hooks: {
+					beforeRequest: [beforeHook],
+					afterResponse: [afterHook]
+				}
+			});
+
+			expect(beforeHook).toHaveBeenCalledTimes(1);
+			expect(afterHook).toHaveBeenCalledTimes(1);
 		});
 	});
 });

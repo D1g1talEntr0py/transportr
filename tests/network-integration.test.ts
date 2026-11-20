@@ -76,4 +76,25 @@ describe('Network Tests', () => {
 			Transportr.unregister(registration);
 		}
 	});
+
+	it('should keep deduplicated response bodies readable after every consumer has received its response', async () => {
+		const transportr = new Transportr(server.url);
+
+		const [ first, second ] = await Promise.all([
+			transportr.get('/stream', { dedupe: true, credentials: 'omit' }),
+			transportr.get('/stream', { dedupe: true, credentials: 'omit' })
+		]);
+
+		expect(first).toBe('chunk-1;chunk-2;chunk-3;');
+		expect(second).toBe('chunk-1;chunk-2;chunk-3;');
+		expect(server.requests.filter(({ pathname }) => pathname === '/stream')).toHaveLength(1);
+	});
+
+	it('should keep a single deduplicated raw response body readable after it is returned', async () => {
+		const transportr = new Transportr(server.url);
+
+		const response = await transportr.request('/stream', { dedupe: true, credentials: 'omit' });
+
+		expect(await response.text()).toBe('chunk-1;chunk-2;chunk-3;');
+	});
 });

@@ -1,7 +1,11 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { Transportr } from '../src/transportr.js';
 import { HttpError } from '../src/http-error.js';
 import { startTestServer, type TestServer } from './scripts/server.js';
+
+const execFileAsync = promisify(execFile);
 
 describe('Environment-specific method behavior in Node.js', () => {
 	let server: TestServer;
@@ -69,16 +73,29 @@ describe('Environment-specific method behavior in Node.js', () => {
 	});
 
 	describe('Environment detection functions', () => {
-		it('should correctly detect that JSDOM window is loaded in Node.js', () => {
-			// JSDOM sets globalThis.window which provides DOM access including Image
-			expect(typeof globalThis.window).toBe('object');
-			expect(typeof globalThis.window.Image).toBe('function');
+		it('should dispatch the native timeout event in a fresh Node child process', async () => {
+			const { stdout } = await execFileAsync(process.execPath, [ '--input-type=module', '-e', `
+				const signal = AbortSignal.timeout(25);
+				await new Promise(resolve => {
+					signal.addEventListener('abort', resolve, { once: true });
+					setTimeout(resolve, 100);
+				});
+				console.log(JSON.stringify({ aborted: signal.aborted, reason: signal.reason.name }));
+			` ], { cwd: process.cwd(), timeout: 5000 });
+
+			const result = JSON.parse(stdout.trim()) as { aborted: boolean; reason: string };
+			expect(result).toEqual({ aborted: true, reason: 'TimeoutError' });
 		});
 
-		it('should detect that Image constructor is available via window.Image', () => {
-			expect(typeof globalThis.window.Image).toBe('function');
-			// But the global Image is not exposed
-			expect(typeof Image).toBe('undefined');
+		it('should keep the lazy JSDOM context private in Node.js', () => {
+			expect(Reflect.get(globalThis, 'window')).toBeUndefined();
+			expect(Reflect.get(globalThis, 'document')).toBeUndefined();
+			expect(Reflect.get(globalThis, 'DOMParser')).toBeUndefined();
+			expect(Reflect.get(globalThis, 'DocumentFragment')).toBeUndefined();
+		});
+
+		it('should not expose the private JSDOM Image constructor globally', () => {
+			expect(Reflect.get(globalThis, 'Image')).toBeUndefined();
 		});
 	});
 

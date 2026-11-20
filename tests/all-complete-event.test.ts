@@ -77,4 +77,26 @@ describe('All Complete Event', () => {
 			Transportr.unregister(registration);
 		}
 	});
+
+	it('should follow lifecycle event order: configured -> success -> complete -> all-complete (LIFE-1)', async () => {
+		const transportr = new Transportr(server.url);
+		const eventOrder: string[] = [];
+
+		const r1 = Transportr.register(Transportr.RequestEvent.CONFIGURED, () => { eventOrder.push('configured') });
+		const r2 = Transportr.register(Transportr.RequestEvent.SUCCESS, () => { eventOrder.push('success') });
+		const r3 = Transportr.register(Transportr.RequestEvent.COMPLETE, () => { eventOrder.push('complete') });
+		const r4 = Transportr.register(Transportr.RequestEvent.ALL_COMPLETE, () => { eventOrder.push('all-complete') });
+
+		try {
+			await transportr.get('/json');
+			await vi.waitFor(() => expect(eventOrder).toContain('all-complete'));
+
+			expect(eventOrder).toEqual(['configured', 'success', 'complete', 'all-complete']);
+		} finally {
+			Transportr.unregister(r1);
+			Transportr.unregister(r2);
+			Transportr.unregister(r3);
+			Transportr.unregister(r4);
+		}
+	});
 });

@@ -75,6 +75,19 @@ describe('Request configuration', () => {
 
 			expect(query).toEqual({ page: '2', active: 'true' });
 		});
+
+		it('should not mutate caller options while normalizing a request', async () => {
+			const headers = { 'x-caller': 'original' };
+			const searchParams = new URLSearchParams('tag=one');
+			const options = { headers, searchParams };
+			const transportr = new Transportr(server.url);
+
+			await transportr.get('/echo', options);
+
+			expect(headers).toEqual({ 'x-caller': 'original' });
+			expect(searchParams.toString()).toBe('tag=one');
+			expect(options).toEqual({ headers, searchParams });
+		});
 	});
 
 	describe('bodyless methods', () => {
@@ -107,9 +120,33 @@ describe('Request configuration', () => {
 			expect(body).toBe('raw=yes');
 			expect(headers['content-type']).toContain('application/x-www-form-urlencoded');
 		});
+
+		it('should preserve an explicit content type for a binary raw body', async () => {
+			const transportr = new Transportr(echoUrl);
+			const bytes = new Uint8Array([ 1, 2, 3 ]);
+
+			const { body, headers } = await transportr.post(bytes, {
+				headers: { 'content-type': 'application/x-protobuf' }
+			}) as unknown as Echo;
+
+			expect(body).toBe('\u0001\u0002\u0003');
+			expect(headers['content-type']).toBe('application/x-protobuf');
+		});
 	});
 
 	describe('XSRF protection', () => {
+		let originalLocation: Location;
+
+		beforeAll(() => {
+			originalLocation = globalThis.location;
+			// Same-origin is decided against the actual page origin, not the instance's configured base URL,
+			// so exercising the "same-origin" path against a real ephemeral test-server origin requires the
+			// page origin to genuinely match it.
+			Object.defineProperty(globalThis, 'location', { value: { origin: new URL(server.url).origin }, writable: true, configurable: true });
+		});
+
+		afterAll(() => { globalThis.location = originalLocation });
+
 		it('should send the token from the default cookie as the default header', async () => {
 			document.cookie = 'XSRF-TOKEN=token-value; path=/';
 			const transportr = new Transportr(server.url);
@@ -144,6 +181,24 @@ describe('Request configuration', () => {
 
 			expect(headers['x-csrf']).toBe('custom-value');
 			expect(headers).not.toHaveProperty('x-xsrf-token');
+		});
+
+		it('should not send the page cookie to an instance whose configured base happens to match the request but differs from the real page origin (BUG-03)', async () => {
+			document.cookie = 'XSRF-TOKEN=token-value; path=/';
+			// The instance base equals the request's destination (as it always does for a relative path),
+			// but the *real* page origin (location.origin) is something else entirely. Previously the
+			// instance base was accepted as an alternate same-origin signal, leaking the page's cookie here.
+			const originalLocation = globalThis.location;
+			Object.defineProperty(globalThis, 'location', { value: { origin: 'http://real-page.example' }, writable: true, configurable: true });
+
+			try {
+				const transportr = new Transportr(server.url);
+				const { headers } = await transportr.get('/echo', { xsrf: true }) as unknown as Echo;
+
+				expect(headers).not.toHaveProperty('x-xsrf-token');
+			} finally {
+				globalThis.location = originalLocation;
+			}
 		});
 	});
 

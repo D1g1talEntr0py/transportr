@@ -23,7 +23,7 @@ describe('Request Options Performance Optimization', () => {
 		Transportr.clearHooks();
 	});
 
-	it('should merge request options without deep cloning on every request', async () => {
+	it('should create fresh merged request options for each request', async () => {
 		const fetchSpy = mockJsonFetch();
 		const transportr = new Transportr(apiBaseUrl, {
 			headers: { 'X-Custom-Header': 'instance-value' },
@@ -31,18 +31,20 @@ describe('Request Options Performance Optimization', () => {
 			credentials: 'same-origin'
 		});
 
-		// Spy on objectMerge to ensure it's not being called excessively
-		const utils = await import('../src/utils.js');
-		const mergeSpy = vi.spyOn(utils, 'objectMerge');
+		await transportr.get('/1', { headers: { 'X-Request-Header': 'first' }, searchParams: { page: 1 } });
+		await transportr.get('/2', { headers: { 'X-Request-Header': 'second' }, searchParams: { page: 2 } });
 
-		// Make a request with custom options
-		await transportr.get('/1', { headers: { 'X-Request-Header': 'request-value' }, cache: 'force-cache' });
+		const firstRequest = fetchSpy.mock.calls[0]!;
+		const secondRequest = fetchSpy.mock.calls[1]!;
+		const firstHeaders = new Headers(firstRequest[1]?.headers as HeadersInit);
+		const secondHeaders = new Headers(secondRequest[1]?.headers as HeadersInit);
 
-		// The optimization should avoid calling objectMerge in processRequestOptions
-		// It should only be called once in the constructor via createOptions
-		expect(mergeSpy).not.toHaveBeenCalled();
-		fetchSpy.mockRestore();
-		mergeSpy.mockRestore();
+		expect(firstHeaders.get('x-custom-header')).toBe('instance-value');
+		expect(firstHeaders.get('x-request-header')).toBe('first');
+		expect(secondHeaders.get('x-custom-header')).toBe('instance-value');
+		expect(secondHeaders.get('x-request-header')).toBe('second');
+		expect(new URL(String(firstRequest[0])).searchParams.get('page')).toBe('1');
+		expect(new URL(String(secondRequest[0])).searchParams.get('page')).toBe('2');
 	});
 
 	it('should correctly override instance options with user options', async () => {
@@ -150,25 +152,40 @@ describe('Request Options Performance Optimization', () => {
 		}
 	});
 
-	it('should handle sequential requests efficiently without accumulating overhead', async () => {
+	it('should preserve merged options without mutating caller objects', async () => {
 		const fetchSpy = mockJsonFetch();
-		const transportr = new Transportr(apiBaseUrl);
+		const instanceHeaders = { 'X-Instance-Header': 'instance' };
+		const instanceSearchParams = { instanceParam: 'instance' };
+		const transportr = new Transportr(apiBaseUrl, {
+			headers: instanceHeaders,
+			searchParams: instanceSearchParams
+		});
+		const requestHeaders = { 'X-User-Header': 'user' };
+		const requestSearchParams = { userParam: 'user' };
+		const requestOptions = {
+			headers: requestHeaders,
+			searchParams: requestSearchParams
+		};
 
-		const startTime = performance.now();
+		await transportr.get('/1', requestOptions);
 
-		// Make 10 sequential requests
-		for (let i = 1; i <= 10; i++) {
-			await transportr.get(`/${i}`);
-		}
+		expect(requestOptions).toEqual({
+			headers: requestHeaders,
+			searchParams: requestSearchParams
+		});
+		expect(instanceHeaders).toEqual({ 'X-Instance-Header': 'instance' });
+		expect(requestHeaders).toEqual({ 'X-User-Header': 'user' });
 
-		const endTime = performance.now();
-		const totalTime = endTime - startTime;
+		const configuredRequest = fetchSpy.mock.calls[0]![1] as RequestInit;
+		const resolvedHeaders = new Headers(configuredRequest.headers as HeadersInit);
+		expect(resolvedHeaders.get('X-Instance-Header')).toBe('instance');
+		expect(resolvedHeaders.get('X-User-Header')).toBe('user');
 
-		// This is a basic check - in a real scenario, we'd compare before/after optimization
-		// The test mainly ensures the functionality still works correctly
-		expect(totalTime).toBeGreaterThan(0);
+		const requestedUrl = new URL(String(fetchSpy.mock.calls[0]![0]));
+		expect(requestedUrl.searchParams.get('instanceParam')).toBe('instance');
+		expect(requestedUrl.searchParams.get('userParam')).toBe('user');
 		fetchSpy.mockRestore();
-	}, 30000);
+	});
 
 	it('should properly handle searchParams merging without deep cloning', async () => {
 		const fetchSpy = mockJsonFetch();

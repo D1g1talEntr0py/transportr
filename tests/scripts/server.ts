@@ -36,15 +36,15 @@ const htmlDocument = `<!DOCTYPE html>
 const xmlDocument = '<?xml version="1.0" encoding="UTF-8"?><catalog><artist id="1"><name>Miles Davis</name></artist></catalog>';
 
 /**
- * Reads the full request body as a UTF-8 string.
+ * Reads the full request body without decoding its bytes.
  * @param request The incoming request.
  * @returns The request body.
  */
-const readBody = async (request: IncomingMessage): Promise<string> => {
+const readBody = async (request: IncomingMessage): Promise<Buffer> => {
 	const chunks: Buffer[] = [];
 	for await (const chunk of request) { chunks.push(chunk as Buffer) }
 
-	return Buffer.concat(chunks).toString('utf8');
+	return Buffer.concat(chunks);
 };
 
 /**
@@ -73,7 +73,7 @@ export const startTestServer = async (): Promise<TestServer> => {
 	 * @param callback The work to run.
 	 * @param delay The delay in milliseconds.
 	 */
-	const schedule = (callback: () => void, delay: number): void => {
+	const schedule = (callback: VoidFunction, delay: number): void => {
 		const timer = setTimeout(() => {
 			timers.delete(timer);
 			callback();
@@ -84,7 +84,15 @@ export const startTestServer = async (): Promise<TestServer> => {
 	const server = createServer((request, response) => {
 		void (async () => {
 			const { pathname, searchParams } = new URL(request.url ?? '/', 'http://localhost');
-			const body = await readBody(request);
+			let bodyBuffer: Buffer;
+			try {
+				bodyBuffer = await readBody(request);
+			} catch {
+				if (!response.writableEnded) { response.destroy() }
+
+				return;
+			}
+			const body = bodyBuffer.toString('utf8');
 
 			requests.push({
 				method: request.method ?? 'GET',
@@ -111,7 +119,7 @@ export const startTestServer = async (): Promise<TestServer> => {
 			}
 
 			if (pathname === '/upload') {
-				return send(response, 200, 'application/json', JSON.stringify({ received: Buffer.byteLength(body) }));
+				return send(response, 200, 'application/json', JSON.stringify({ received: bodyBuffer.byteLength }));
 			}
 
 			if (pathname === '/no-content-type') {
