@@ -1,14 +1,15 @@
-import { SignalErrors, SignalEvents, abortEvent, eventListenerOptions, timeoutEvent } from './constants.js';
-import type { AbortConfiguration, AbortEvent, AbortSignalEvent } from '@types';
+import { SetMultiMap } from '@d1g1tal/collections';
+import { SignalErrors, SignalEvents, abortEvent, timeoutEvent } from './constants.js';
+import type { AbortOptions, AbortEvent, AbortSignalEvent } from '@types';
+
+/** Options for adding event listeners */
+const eventListenerOptions: AddEventListenerOptions = { once: true, passive: true };
 
 /** Class representing a controller for abort signals, allowing for aborting requests and handling timeout events */
-export class SignalController {
-	readonly #abortSignal: AbortSignal;
+export class SignalController implements EventListenerObject {
+	readonly #abortSignal;
 	readonly #abortController = new AbortController();
-	/** Lazily-allocated. Tracks user-attached listeners for cleanup. */
-	#events: Map<EventListener, string> | undefined;
-	/** True when the signal is a composite (AbortSignal.any wrapper) — only then must we remove the internal abort listener. */
-	readonly #hasComposite: boolean;
+	readonly #events = new SetMultiMap<string, EventListenerOrEventListenerObject>();
 
 	/**
 	 * Creates a new SignalController instance.
@@ -17,41 +18,23 @@ export class SignalController {
 	 * @param options.timeout - The timeout value in milliseconds. Defaults to Infinity.
 	 * @throws {RangeError} If the timeout value is negative.
 	 */
-	constructor({ signal, timeout = Infinity }: AbortConfiguration = {}) {
+	constructor({ signal, timeout = Infinity }: AbortOptions = {}) {
 		if (timeout < 0) { throw new RangeError('The timeout cannot be negative') }
 
-		const hasExternal = signal != null;
-		const hasTimeout = timeout !== Infinity;
+		this.#abortSignal = this.#composeSignal(timeout, signal);
 
-		// Fast path: no external signal and no timeout — reuse the internal controller's signal directly.
-		// Avoids AbortSignal.any allocation and the abort listener (only required for timeout dispatch).
-		if (!hasExternal && !hasTimeout) {
-			this.#abortSignal = this.#abortController.signal;
-			this.#hasComposite = false;
-			return;
-		}
-
-		const signals: AbortSignal[] = [ this.#abortController.signal ];
-		if (hasExternal) { signals.push(signal) }
-		if (hasTimeout) { signals.push(AbortSignal.timeout(timeout)) }
-
-		this.#abortSignal = AbortSignal.any(signals);
-		this.#hasComposite = true;
-		// Only register the abort listener when a timeout is in play (it dispatches the synthetic timeout event).
-		if (hasTimeout) {
-			this.#abortSignal.addEventListener(SignalEvents.ABORT, this, eventListenerOptions);
-		}
+		// Listen for every composite abort because any input signal can carry a TimeoutError reason.
+		this.onAbort(this);
 	}
 
 	/**
 	 * Handles the 'abort' event. If the event is caused by a timeout, the 'timeout' event is dispatched.
-	 * Guards against a timeout firing after a manual abort to prevent spurious timeout events.
 	 * @param event The event to abort with
-	 * @see https://developer.mozilla.org/en-US/docs/Web/API/EventTarget/addEventListener#specifying_this_using_bind
 	 */
-	handleEvent({ target: { reason } }: AbortSignalEvent): void {
-		if (this.#abortController.signal.aborted) { return }
-		if (reason instanceof DOMException && reason.name === SignalErrors.TIMEOUT) { this.#abortSignal.dispatchEvent(timeoutEvent()) }
+	handleEvent({ target }: AbortSignalEvent): void {
+		if (SignalController.#isTimeout((target === null ? this.#abortSignal : target).reason)) {
+			this.#abortSignal.dispatchEvent(timeoutEvent());
+		}
 	}
 
 	/**
@@ -68,7 +51,7 @@ export class SignalController {
 	 * @param eventListener The listener to add
 	 * @returns The SignalController
 	 */
-	onAbort(eventListener: EventListener): SignalController {
+	onAbort(eventListener: EventListenerOrEventListenerObject): SignalController {
 		return this.#addEventListener(SignalEvents.ABORT, eventListener);
 	}
 
@@ -78,7 +61,7 @@ export class SignalController {
 	 * @param eventListener The listener to add
 	 * @returns The SignalController
 	 */
-	onTimeout(eventListener: EventListener): SignalController {
+	onTimeout(eventListener: EventListenerOrEventListenerObject): SignalController {
 		return this.#addEventListener(SignalEvents.TIMEOUT, eventListener);
 	}
 
@@ -97,20 +80,34 @@ export class SignalController {
 	 * @returns The SignalController
 	 */
 	destroy(): SignalController {
-		// Only remove the internal abort listener if it was actually registered (composite signals with a timeout).
-		if (this.#hasComposite) {
-			this.#abortSignal.removeEventListener(SignalEvents.ABORT, this, eventListenerOptions);
+		for (const [ type, eventListeners ] of this.#events) {
+			for (const eventListener of eventListeners) { this.#abortSignal.removeEventListener(type, eventListener, eventListenerOptions) }
 		}
 
-		const events = this.#events;
-		if (events !== undefined) {
-			for (const [ eventListener, type ] of events) {
-				this.#abortSignal.removeEventListener(type, eventListener, eventListenerOptions);
-			}
-			events.clear();
-		}
+		this.#events.clear();
 
 		return this;
+	}
+
+	/**
+	 * Creates a composite abort signal that combines the internal abort signal, an optional external signal, and an optional timeout.
+	 * @param timeout The timeout value in milliseconds
+	 * @param signal The external abort signal to include
+	 * @returns The composite abort signal
+	 */
+	#composeSignal(timeout: number, signal?: AbortSignal | null) {
+		const hasExternal = signal != null;
+		const hasTimeout = timeout !== Infinity;
+
+		if (!hasExternal && !hasTimeout) { return this.#abortController.signal }
+
+		const signals: AbortSignal[] = [ this.#abortController.signal ];
+
+		if (hasExternal) { signals.push(signal) }
+
+		if (hasTimeout) { signals.push(AbortSignal.timeout(timeout)) }
+
+		return AbortSignal.any(signals);
 	}
 
 	/**
@@ -120,11 +117,34 @@ export class SignalController {
 	 * @param eventListener The listener to add
 	 * @returns The SignalController
 	 */
-	#addEventListener(type: string, eventListener: EventListener): SignalController {
+	#addEventListener(type: string, eventListener: EventListenerOrEventListenerObject) {
 		this.#abortSignal.addEventListener(type, eventListener, eventListenerOptions);
-		(this.#events ??= new Map()).set(eventListener, type);
+		this.#events.add(type, eventListener);
+
+		if (this.#abortSignal.aborted) {
+			const event = type === SignalEvents.ABORT ? abortEvent() : SignalController.#isTimeout(this.#abortSignal.reason) ? timeoutEvent() : undefined;
+
+			if (event) {
+				if (typeof eventListener === 'function') {
+					eventListener(event);
+				} else {
+					eventListener.handleEvent(event);
+				}
+
+				this.#abortSignal.removeEventListener(type, eventListener, eventListenerOptions);
+			}
+		}
 
 		return this;
+	}
+
+	/**
+	 * Checks whether an abort reason represents a timeout.
+	 * @param reason The abort reason.
+	 * @returns True if the reason is a TimeoutError DOMException.
+	 */
+	static #isTimeout(reason: unknown): boolean {
+		return reason instanceof DOMException && reason.name === SignalErrors.TIMEOUT;
 	}
 
 	/**

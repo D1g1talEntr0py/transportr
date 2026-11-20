@@ -81,6 +81,23 @@ describe('SignalController', () => {
 		expect(eventListener).toHaveBeenCalledTimes(0);
 	});
 
+	it('should make repeated destroy calls harmless when no listeners were registered', () => {
+		const signalController = new SignalController({ timeout: 1000 });
+
+		expect(signalController.destroy()).toBe(signalController);
+		expect(signalController.destroy()).toBe(signalController);
+	});
+
+	it('should remove the same callback registered for abort and timeout', () => {
+		const signalController = new SignalController({ timeout: 1000 });
+		const listener = vi.fn();
+
+		signalController.onAbort(listener).onTimeout(listener).destroy();
+		signalController.abort();
+
+		expect(listener).not.toHaveBeenCalled();
+	});
+
 	it('should output the value of the toStringTag property as "[object SignalController]"', () => {
 		const signalController = new SignalController();
 
@@ -106,6 +123,55 @@ describe('SignalController', () => {
 	}, 5000);
 
 	describe('external signals', () => {
+		it('should notify a late abort listener when the external signal is already aborted', () => {
+			const externalController = new AbortController();
+			externalController.abort();
+			const signalController = new SignalController({ signal: externalController.signal });
+			const abortListener = vi.fn();
+
+			signalController.onAbort(abortListener);
+
+			expect(abortListener).toHaveBeenCalledOnce();
+			expect(abortListener.mock.calls[0]![0].type).toBe('abort');
+		});
+
+		it('should notify a late timeout listener for an already timed-out signal', () => {
+			const externalController = new AbortController();
+			externalController.abort(new DOMException('The operation timed out', 'TimeoutError'));
+			const signalController = new SignalController({ signal: externalController.signal });
+			const timeoutListener = vi.fn();
+
+			signalController.onTimeout(timeoutListener);
+
+			expect(timeoutListener).toHaveBeenCalledOnce();
+			expect(timeoutListener.mock.calls[0]![0].type).toBe('timeout');
+		});
+
+		it('should not notify existing abort listeners when a late listener is added', () => {
+			const externalController = new AbortController();
+			externalController.abort();
+			const signalController = new SignalController({ signal: externalController.signal });
+			const existingListener = vi.fn();
+			const lateListener = vi.fn();
+
+			signalController.onAbort(existingListener);
+			signalController.onAbort(lateListener);
+
+			expect(existingListener).toHaveBeenCalledOnce();
+			expect(lateListener).toHaveBeenCalledOnce();
+		});
+
+		it('should not dispatch a timeout event to a late listener when the abort was not a timeout', () => {
+			const externalController = new AbortController();
+			externalController.abort(new Error('cancelled'));
+			const signalController = new SignalController({ signal: externalController.signal });
+			const dispatchEvent = vi.spyOn(signalController.signal, 'dispatchEvent').mockReturnValue(true);
+
+			signalController.onTimeout(vi.fn<(event: Event) => void>());
+
+			expect(dispatchEvent).not.toHaveBeenCalled();
+		});
+
 		it('should abort when an external signal aborts and no timeout is configured', () => {
 			const externalController = new AbortController();
 			const signalController = new SignalController({ signal: externalController.signal });

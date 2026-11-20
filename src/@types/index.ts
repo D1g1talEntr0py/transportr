@@ -32,9 +32,9 @@ type AbortSignalEvent = Event & { target: AbortSignal };
 type AbortEvent = CustomEvent<{ cause: 'AbortError' }>;
 type TimeoutEvent = CustomEvent<{ cause: 'TimeoutError' }>;
 
-type AbortConfiguration = {
-	signal?: AbortSignal | null;
-	timeout?: number;
+type AbortOptions = {
+	signal?: AbortSignal | null,
+	timeout?: number
 };
 
 type MediaTypeValues = LiteralUnion<typeof ContentType[keyof typeof ContentType]>;
@@ -181,7 +181,7 @@ export type {
 	AbortEvent,
 	TimeoutEvent,
 	AbortSignalEvent,
-	AbortConfiguration,
+	AbortOptions,
 	AfterResponseHook,
 	BeforeErrorHook,
 	BeforeRequestHook,
