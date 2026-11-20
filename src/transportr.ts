@@ -191,7 +191,7 @@ export class Transportr {
 	 * @returns A new {@link EventRegistration} instance.
 	 */
 	static register(event: RequestEvent, handler: RequestEventHandler, context?: unknown): EventRegistration {
-		const registration = Transportr.#globalSubscribr.subscribe(event, handler, context);
+		const registration = Transportr.#globalSubscribr.subscribe(event, handler, { context });
 		Transportr.#globalSubCounts[event] = (Transportr.#globalSubCounts[event] ?? 0) + 1;
 		return registration;
 	}
@@ -359,7 +359,7 @@ export class Transportr {
 	 * @returns An object that can be used to remove the event handler.
 	 */
 	register(event: RequestEvent, handler: RequestEventHandler, context?: unknown): EventRegistration {
-		const registration = this.#subscribr.subscribe(event, handler, context);
+		const registration = this.#subscribr.subscribe(event, handler, { context });
 		this.#subCounts[event] = (this.#subCounts[event] ?? 0) + 1;
 		return registration;
 	}
@@ -1610,9 +1610,12 @@ export class Transportr {
 		if (!hasGlobal && !hasLocal) { return }
 
 		// Lazily allocate the CustomEvent only when at least one subscriber exists.
-		const evt = event ?? new CustomEvent(name);
-		if (hasGlobal) { Transportr.#globalSubscribr.publish(name, evt, data) }
-		if (hasLocal) { this.#subscribr.publish(name, evt, data) }
+		event ??= new CustomEvent(name);
+		const publishOptions = { event, data };
+
+		if (hasGlobal) { Transportr.#globalSubscribr.publish(name, publishOptions) }
+
+		if (hasLocal) { this.#subscribr.publish(name, publishOptions) }
 	}
 
 	/**

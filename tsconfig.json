@@ -18,6 +18,6 @@
 	"include": [ "./src" ],
 	"tsbuild": {
 		"iife": true,
-		"noExternal": [ "@d1g1tal/media-type", "@d1g1tal/subscribr", "dompurify" ]
+		"noExternal": [ "@d1g1tal/collections", "@d1g1tal/media-type", "@d1g1tal/subscribr", "dompurify", "evicting-cache" ]
 	}
 }
