@@ -17,3 +17,5 @@ node_modules
 benchmarks/
 tests/coverage/
 .tsbuild/
+/docs/*
+!/docs/release-process.md
