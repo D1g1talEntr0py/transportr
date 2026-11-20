@@ -27,23 +27,32 @@ export const isRawBody = (body: unknown): body is Exclude<BodyInit, string> =>
  */
 export const getCookieValue = (name: string): string | undefined => {
 	if (typeof document === 'undefined') { return }
-	const cookieStr = document.cookie;
-	if (!cookieStr) { return }
+
+	const cookie = document.cookie;
+
+	if (!cookie) { return }
 
 	const prefix = `${name}=`;
 	const prefixLength = prefix.length;
-	const cookieLength = cookieStr.length;
+	const cookieLength = cookie.length;
 	let start = 0;
 
 	while (start < cookieLength) {
 		// Skip leading whitespace (cookies are separated by '; ').
-		while (start < cookieLength && cookieStr.charCodeAt(start) === 32) { start++ }
+		while (start < cookieLength && cookie.charCodeAt(start) === 32) { start++ }
 
-		let end = cookieStr.indexOf(';', start);
+		let end = cookie.indexOf(';', start);
+
 		if (end === -1) { end = cookieLength }
 
-		if (end - start >= prefixLength && cookieStr.startsWith(prefix, start)) {
-			return decodeURIComponent(cookieStr.slice(start + prefixLength, end));
+		if (end - start >= prefixLength && cookie.startsWith(prefix, start)) {
+			const value = cookie.slice(start + prefixLength, end);
+
+			try {
+				return decodeURIComponent(value);
+			} catch {
+				return value;
+			}
 		}
 
 		start = end + 1;

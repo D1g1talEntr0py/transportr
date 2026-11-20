@@ -105,6 +105,11 @@ describe('Utils', () => {
 			expect(getCookieValue('token')).toBe('hello world');
 		});
 
+		it('should safely return raw value for malformed URI-encoded cookie values without throwing', () => {
+			Object.defineProperty(document, 'cookie', { value: 'token=%E0%A4%A', writable: true, configurable: true });
+			expect(getCookieValue('token')).toBe('%E0%A4%A');
+		});
+
 		it('should handle cookies with leading spaces', () => {
 			Object.defineProperty(document, 'cookie', { value: '  token=abc', writable: true, configurable: true });
 			expect(getCookieValue('token')).toBe('abc');
@@ -113,6 +118,12 @@ describe('Utils', () => {
 		it('should not match partial cookie names', () => {
 			Object.defineProperty(document, 'cookie', { value: 'mytoken=abc', writable: true, configurable: true });
 			expect(getCookieValue('token')).toBeUndefined();
+		});
+
+		it('should return an empty cookie value', () => {
+			Object.defineProperty(document, 'cookie', { value: 'token=', writable: true, configurable: true });
+
+			expect(getCookieValue('token')).toBe('');
 		});
 	});
 
