@@ -18,8 +18,10 @@ export default defineConfig({
 	},
 	optimizeDeps,
 	test: {
-		globals: true,
-		// Use project-based configuration for different environments
+		globals: false,
+		pool: 'threads',
+		fsModuleCache: true,
+		// Use project-based configuration for different environments.
 		projects: [
 			defineProject({
 				// Integration tests use node environment for better compatibility with fetch/AbortSignal
@@ -32,11 +34,12 @@ export default defineConfig({
 				}
 			}),
 			defineProject({
-				// Unit tests use jsdom environment for any DOM-related functionality
+				// Unit tests default to Node for faster startup and true native Fetch/AbortSignal behavior.
+				// DOM-only suites opt in to jsdom via file-level directives.
 				optimizeDeps,
 				test: {
 					name: 'unit',
-					environment: 'jsdom',
+					environment: 'node',
 					include: ['tests/*.test.ts'],
 					exclude: ['tests/{global-event-handler,abort-all,all-complete-event,network-integration,environment-specific,signal-controller-cleanup,request-options-optimization,mediatype-caching,hooks,response-handlers-error,response-handlers-browser}.test.ts'],
 					setupFiles: './tests/scripts/setup.ts'
@@ -44,7 +47,7 @@ export default defineConfig({
 			}),
 			defineProject({
 				// Browser tests run in real Chromium via Playwright.
-				// These validate behaviour that jsdom cannot reproduce faithfully,
+				// These validate behavior that jsdom cannot reproduce faithfully,
 				// specifically DOMPurify interacting with a real HTML parser.
 				optimizeDeps,
 				test: {
@@ -56,7 +59,7 @@ export default defineConfig({
 						provider: playwright(),
 						instances: [{ browser: 'chromium' }],
 					},
-					include: ['tests/response-handlers-browser.test.ts'],
+					include: ['tests/response-handlers-browser.test.ts']
 				}
 			})
 		],
@@ -65,7 +68,7 @@ export default defineConfig({
 			reportsDirectory: './tests/coverage',
 			include: ['src/**/*.ts'],
 			exclude: ['node_modules/', 'src/@types/'],
-			clean: true,
+			clean: true
 		}
 	}
 });

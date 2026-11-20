@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, beforeEach, vi } from 'vitest';
 import { MediaType } from '@d1g1tal/media-type';
 import { Transportr } from '../src/transportr.js';

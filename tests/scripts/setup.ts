@@ -1,8 +1,10 @@
 import { beforeAll, vi } from 'vitest';
 
-// Setup file for Vitest tests
+// Setup file for Vitest tests.
+// Keep native Node environments faithful; only jsdom/browser-like environments receive
+// objectURL shims, and they do so explicitly for the suites that need them.
 beforeAll(() => {
-  // Ensure AbortController and AbortSignal are properly available
+  // Ensure AbortController and AbortSignal are properly available.
   if (!globalThis.AbortController) {
     globalThis.AbortController = AbortController;
   }
@@ -11,7 +13,12 @@ beforeAll(() => {
     globalThis.AbortSignal = AbortSignal;
   }
 
-  // Setup URL object methods with vi spies for testing
+  const hasDom = typeof document !== 'undefined' && typeof document.createElement === 'function';
+  if (!hasDom) {
+    return;
+  }
+
+  // Setup URL object methods with vi spies for jsdom/browser-like tests.
   if (!globalThis.URL.createObjectURL || !vi.isMockFunction(globalThis.URL.createObjectURL)) {
     globalThis.URL.createObjectURL = vi.fn(() => 'blob:mock-url');
   }
@@ -20,7 +27,7 @@ beforeAll(() => {
     globalThis.URL.revokeObjectURL = vi.fn();
   }
 
-  // Also set up global.URL for tests that access it directly
+  // Also set up global.URL for tests that access it directly.
   if (!global.URL) {
     global.URL = globalThis.URL;
   } else {

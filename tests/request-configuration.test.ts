@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { Transportr } from '../src/transportr.js';
 import type { RequestOptions } from '../src/@types/index.js';

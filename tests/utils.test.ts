@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { isRequestBodyMethod, isRawBody, getCookieValue, isString, isObject, objectMerge, serialize } from '../src/utils.js';
 

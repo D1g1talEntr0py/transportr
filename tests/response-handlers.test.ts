@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { Transportr } from '../src/transportr.js';
 import { ContentType } from '../src/content-type.js';
