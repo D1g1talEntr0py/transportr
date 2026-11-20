@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24, 26]
+        node: [24, 26]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,10 +29,44 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm type-check
-      - run: pnpm test:coverage:unit
       - run: pnpm build
-      - name: Upload coverage to Codecov
-        if: matrix.node == 24
+      - run: pnpm exec tsc --noEmit -p tests/tsconfig.json
+      - run: pnpm exec vitest run --project unit
+
+  integration-tests:
+    name: Integration Tests (Node 26)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec vitest run --project integration
+        env:
+          MOCK_API_KEY: ${{ secrets.MOCK_API_KEY }}
+
+  browser-tests:
+    name: Browser Tests (Chromium)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm exec vitest run --project browser
+      - run: pnpm exec vitest run --project unit --project integration --project browser --coverage
+      - name: Upload combined coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
           files: tests/coverage/coverage-final.json
