@@ -6,43 +6,35 @@
 [![codecov](https://img.shields.io/codecov/c/github/D1g1talEntr0py/transportr?label=coverage)](https://codecov.io/gh/D1g1talEntr0py/transportr)
 [![License: MIT](https://img.shields.io/github/license/D1g1talEntr0py/transportr)](https://github.com/D1g1talEntr0py/transportr/blob/main/LICENSE)
 [![Node.js](https://img.shields.io/node/v/@d1g1tal/transportr)](https://nodejs.org)
-[![TypeScript](https://img.shields.io/badge/TypeScript-4.5-blue?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-blue?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
 A TypeScript Fetch API wrapper providing type-safe HTTP requests with advanced abort/timeout handling, event-driven architecture, and automatic content-type based response processing.
 
 ## Features
 
-- **Type-safe** — Full TypeScript support with strict types, branded JSON strings, and typed headers
+- **Type-safe** — Strict TypeScript checking in the supported compiler setup, branded JSON strings, and typed headers
 - **Automatic response handling** — Content-type based response parsing (JSON, HTML, XML, images, streams, etc.)
-- **Abort & timeout management** — Per-request timeouts, `AbortController` integration, and `abortAll()` for cleanup
-- **Event-driven** — Global and instance-level lifecycle events (`configured`, `success`, `error`, `complete`, etc.)
-- **Retry logic** — Configurable retry with exponential backoff, status code filtering, and method filtering
-- **Request deduplication** — Identical in-flight GET/HEAD requests share a single fetch
-- **Lifecycle hooks** — `beforeRequest`, `afterResponse`, `beforeError` hooks at global, instance, and per-request levels
-- **XSRF/CSRF protection** — Automatic cookie-to-header token injection
+- **Abort & timeout management** — Per-request timeouts, `AbortController` composition, and `abortAll()` for cleanup
+- **Event-driven** — Global and instance-level lifecycle events (`configured`, `success`, `error`, `complete`, `all-complete`)
+- **Retry logic** — Configurable retry with exponential backoff, `Retry-After` support, instant abort cancellation, and method/status filtering
+- **Request deduplication** — Tenant-isolated in-flight GET/HEAD request sharing
+- **Lifecycle hooks** — `beforeRequest`, `afterResponse`, `beforeError` hooks with full method parity across raw, convenience, and streaming APIs
+- **XSRF/CSRF protection** — Automatic same-origin cookie-to-header token injection with cross-origin safeguards
 - **HTML selectors** — Extract specific elements from HTML responses with CSS selectors
-- **FormData auto-detection** — Automatically handles FormData, Blob, ArrayBuffer, and stream bodies
-- **Streaming** — SSE (`getEventStream`) and NDJSON (`getJsonStream`) as `AsyncIterable`
+- **FormData auto-detection** — Automatically handles FormData, Blob, ArrayBuffer, and stream bodies with Node.js half-duplex streaming support
+- **Streaming** — SSE and NDJSON parsing as `AsyncIterable`, with configurable byte limits per event/record
 - **Progress tracking** — Download and upload progress callbacks with loaded/total/percentage
+- **Fetch injection** — Custom `fetch` implementation support for SSR frameworks and test environments
 - **Safe results** — `unwrap: false` option returns `Result<T>` tuples instead of throwing
 - **Concurrent helpers** — `Transportr.all()` and `Transportr.race()` with auto-abort for race losers
 
 ## Why Transportr?
 
+Error diagnostics capture at most 64 KB by default (`maxErrorBodyBytes`) and preserve only a complete UTF-8 prefix when truncation is required. Set it to `0` to capture no bytes. SSE events and NDJSON records are bounded to 1 MB by default (`maxStreamRecordBytes`); oversized records are rejected and their readers are cancelled. Both options require finite, non-negative safe integers, and `0` means no bytes are allowed for that operation.
+
 The HTTP client space in JavaScript/TypeScript is crowded. Here's where Transportr fits and why it may be the right choice for your project.
 
-### The Competition at a Glance
-
-| Library | Minified | Gzipped | Engine | Request API | Philosophy |
-|---------|----------|---------|--------|-------------|------------|
-| axios | 35.4 kB | 13.9 kB | ≥ 10 | XMLHttpRequest / http | Kitchen-sink, XHR-based |
-| ky | 13.7 kB | 4.9 kB | ≥ 18 | Fetch | Tiny fetch wrapper, browser-first |
-| ofetch | 9.3 kB | 3.8 kB | ≥ 18 | Fetch | Universal, minimal API |
-| wretch | 4.8 kB | 1.9 kB | ≥ 14 | Fetch | Fluent-chain, middleware-based |
-| got | — | ~43 kB | ≥ 18 | http/https | Node-only, feature-rich |
-| transportr | 27 kB | 8.5 kB* | ≥ 22 | Fetch | Content-type-aware, event-driven |
-
-Sizes from [Bundlephobia](https://bundlephobia.com). \*Transportr bundles `@d1g1tal/media-type`, `@d1g1tal/subscribr`, and DOMPurify. Optional `jsdom` peer dependency is **not** included — only needed for HTML/XML/DOM features in Node.js.
+Bundle and competitor comparisons are deliberately not presented as release claims here. The readiness plan records pinned local artifact measurements and explains their fixture, splitting, and runtime limits; those measurements are not a controlled comparison with other clients.
 
 ### What Every Fetch Wrapper Gives You
 
@@ -80,10 +72,10 @@ const fragment = await api.getHtmlFragment('/partial');
 // Returns Promise<void> — script fetched, verified, injected into <head>
 await api.getScript('https://cdn.example.com/widget.js');
 
-// Returns Promise<void> — stylesheet fetched and injected into <head>
+// Returns Promise<DisposableStylesheet> — stylesheet fetched and injected into <head>; call dispose() to remove it
 await api.getStylesheet('https://cdn.example.com/theme.css');
 
-// Returns Promise<HTMLImageElement> — decoded, memory-safe
+// Returns Promise<HTMLImageElement> in a browser
 const img = await api.getImage('/assets/photo.webp');
 
 // Returns Promise<ReadableStream> — for large payloads
@@ -185,12 +177,13 @@ Useful for partial page loading, widget hydration, and scraping structured conte
 
 #### 4. Script & Stylesheet Injection with Cleanup
 
-`getScript()` and `getStylesheet()` use `URL.createObjectURL()` to inject remote assets, then automatically revoke the object URL after load/error. No memory leaks, no dangling blob URLs:
+`getScript()` and `getStylesheet()` use `URL.createObjectURL()` to inject remote assets. Script URLs are revoked after load/error. A successful stylesheet is returned as its `HTMLLinkElement` with a `dispose()` method and retains its object URL while applied; call `dispose()` to remove it and revoke the URL:
 
 ```typescript
-// Loads, verifies, injects, and cleans up automatically
 await api.getScript('https://partner.example.com/sdk.js');
-await api.getStylesheet('https://cdn.example.com/theme.css');
+const theme = await api.getStylesheet('https://cdn.example.com/theme.css');
+// Later, when the theme is no longer needed
+theme?.dispose();
 ```
 
 This is a real pattern for micro-frontend loaders and dynamic plugin systems. No other HTTP client handles it.
@@ -302,8 +295,8 @@ await api.get('/data', { hooks: { beforeError: [notify] } }); // Only this call
 
 ## Requirements
 
-- **Node.js** ≥ 22.0.0 or a modern browser with native [Fetch API](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API) and `AbortController` support
-- `jsdom` is an **optional peer dependency** — only needed for HTML/XML/DOM features in Node.js. Install it separately if you use `getHtml()`, `getXml()`, `getHtmlFragment()`, `getScript()`, `getStylesheet()`, or `getImage()` in a non-browser environment:
+- **Node.js** ≥ 22.0.0 for the package core, or a modern browser with native [Fetch API](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API) and `AbortController` support
+- `jsdom` is an **optional peer dependency** for Node-side HTML/XML parsing. The current jsdom 30 development setup requires Node.js `^22.22.2 || ^24.15.0 || >=26.0.0`; browser-only resource loaders (`getScript()`, `getStylesheet()`, and `getImage()`) reject in Node/jsdom rather than providing browser subresource loading:
 
 ```bash
 pnpm add jsdom
@@ -343,7 +336,7 @@ const api = new Transportr('https://api.example.com');
 const data = await api.getJson('/users/1');
 
 // POST with JSON body — automatically serialized, no Content-Type needed
-const created = await api.post('/users', { body: { name: 'Alice' } });
+const created = await api.post('/users', { name: 'Alice' });
 
 // GET with search params
 const results = await api.getJson('/search', { searchParams: { q: 'term', page: 1 } });
@@ -356,6 +349,12 @@ const user = await api.get<User>('/users/1');
 const api2 = new Transportr('https://api.example.com', {
 	headers: { 'authorization': 'Bearer token', 'accept-language': 'en-US' }
 });
+```
+
+Public types (options, hooks, results, streams, events) are exported from the package root:
+
+```typescript
+import type { RequestOptions, HookOptions, Result, ServerSentEvent, DisposableStylesheet } from '@d1g1tal/transportr';
 ```
 
 ## Browser / CDN Usage
@@ -452,7 +451,7 @@ v3.0 contains breaking renames plus new features. The renames are all find-and-r
 
 - **Streaming responses** — `getEventStream()` returns an `AsyncIterable<ServerSentEvent>` for SSE endpoints; `getJsonStream<T>()` returns an `AsyncIterable<T>` for NDJSON feeds.
 - **Progress tracking** — `onDownloadProgress` and `onUploadProgress` callbacks in request options provide `{ loaded, total, percentage }` updates.
-- **Safe results** — Pass `unwrap: false` per-request or in the constructor to get `Result<T>` tuples (`[true, data]` or `[false, error]`) instead of thrown errors.
+- **Safe results** — Pass `unwrap: false` per-request to get `Result<T>` tuples (`[true, data]` or `[false, error]`) instead of thrown errors.
 - **Concurrent helpers** — `Transportr.all()` for parallel requests; `Transportr.race()` races requests and auto-aborts the losers.
 - **Typed events** — `register()` now narrows the event data type based on the event name.
 
@@ -461,7 +460,7 @@ v3.0 contains breaking renames plus new features. The renames are all find-and-r
 ### Constructor
 
 ```typescript
-new Transportr(url?: URL | string | RequestOptions, options?: RequestOptions)
+new Transportr(url?: URL | string | Omit<RequestOptions, 'unwrap'>, options?: Omit<RequestOptions, 'unwrap'>)
 ```
 
 Creates a new instance. When `url` is omitted, defaults to `globalThis.location.origin`.
@@ -512,10 +511,10 @@ api
 | Method | Description |
 |--------|-------------|
 | `get(path?, options?)` | GET request with auto content-type handling |
-| `post(path?, options?)` | POST request |
-| `put(path?, options?)` | PUT request |
-| `patch(path?, options?)` | PATCH request |
-| `delete(path?, options?)` | DELETE request |
+| `post(path?, body?, options?)` | POST request |
+| `put(path?, body?, options?)` | PUT request |
+| `patch(path?, body?, options?)` | PATCH request |
+| `delete(path?, body?, options?)` | DELETE request |
 | `head(path?, options?)` | HEAD request |
 | `options(path?, options?)` | OPTIONS request (returns allowed methods) |
 | `request(path?, options?)` | Raw request returning `TypedResponse<T>` |
@@ -528,8 +527,8 @@ api
 | `getHtml(path?, options?, selector?)` | `Document \| Element` | `text/html` |
 | `getHtmlFragment(path?, options?, selector?)` | `DocumentFragment \| Element` | `text/html` |
 | `getXml(path?, options?)` | `Document` | `application/xml` |
-| `getScript(path?, options?)` | `void` (injected into DOM) | `application/javascript` |
-| `getStylesheet(path?, options?)` | `void` (injected into DOM) | `text/css` |
+| `getScript(path?, options?)` | `void` (browser-only injection) | `application/javascript` |
+| `getStylesheet(path?, options?)` | `HTMLLinkElement & { dispose() }` (browser-only injection) | `text/css` |
 | `getBlob(path?, options?)` | `Blob` | `application/octet-stream` |
 | `getImage(path?, options?)` | `HTMLImageElement` | `image/*` |
 | `getBuffer(path?, options?)` | `ArrayBuffer` | `application/octet-stream` |
@@ -545,12 +544,13 @@ type RequestOptions = {
 	searchParams?: URLSearchParams | string | Record<string, string | number | boolean>;
 	timeout?: number;              // Default: 30000ms
 	global?: boolean;              // Emit global events (default: true)
-	body?: BodyInit | JsonObject;  // Auto-serialized for JSON content-type
+	body?: BodyInit | JsonObject;  // Passed as the second argument to body methods
 	retry?: number | RetryOptions;
 	dedupe?: boolean;              // Deduplicate identical GET/HEAD requests
 	xsrf?: boolean | XsrfOptions;
-	hooks?: HooksOptions;
+	hooks?: HookOptions;
 	unwrap?: boolean;              // false → return Result<T> tuple instead of throwing
+	elementAttributes?: ElementAttributes; // nonce/integrity/crossOrigin/referrerPolicy for getScript/getStylesheet/getImage
 	sanitizePreset?: 'strict' | 'balanced' | 'relaxed' | 'bypass';
 	sanitization?: {
 		preset?: 'strict' | 'balanced' | 'relaxed' | 'bypass';
@@ -559,8 +559,8 @@ type RequestOptions = {
 		allowScripts?: boolean;
 		allowStyles?: boolean;
 	};
-	onDownloadProgress?: (progress: DownloadProgress) => void;
-	onUploadProgress?: (progress: DownloadProgress) => void;
+	onDownloadProgress?: (progress: TransferStatus) => void;
+	onUploadProgress?: (progress: TransferStatus) => void;
 	// ...all standard RequestInit properties (cache, credentials, mode, etc.)
 };
 ```
@@ -583,6 +583,10 @@ await api.get('/data', {
 });
 ```
 
+`Retry-After` accepts an integer number of seconds or an HTTP date. A valid delay that exceeds the configured timeout or the platform timer range is honored by stopping retries rather than retrying early. The default policy retries `413` only for methods in the default idempotent method list; POST is not retried for `413` unless its method is explicitly allowed. Retry counts and delays must be finite, non-negative values within the supported timer range.
+
+Retries never replay a caller-owned `ReadableStream`, because Fetch request streams are one-shot. A stream request with retry enabled is sent once and fails without attempting to submit a consumed body again. Use a fresh request with a new stream when the application can safely replay the upload; buffered bodies such as `Blob`, byte views, and serialized JSON remain retryable when their method and status policy allow it.
+
 ### Request Deduplication
 
 When `dedupe: true`, identical in-flight GET/HEAD requests share a single fetch call. Each consumer receives a cloned response.
@@ -594,6 +598,8 @@ const [a, b] = await Promise.all([
 	api.get('/data', { dedupe: true })
 ]);
 ```
+
+Raw responses and parsed streams remain caller-owned after headers are available. Consume or cancel their body, or call `response.dispose()` / `stream.dispose()` when abandoning them. `api.abortAll()` cancels only operations created by that instance; `Transportr.abortAll()` cancels all active operations.
 
 ### Lifecycle Hooks
 
@@ -650,19 +656,18 @@ Additional events: `retry` (emitted on each retry attempt)
 Non-2xx responses throw an error with `name === 'HttpError'`. Aborted and timed-out requests also produce an `HttpError` with synthetic status codes.
 
 ```typescript
-import type { HttpError } from '@d1g1tal/transportr';
+import { isHttpError } from '@d1g1tal/transportr';
 
 try {
 	const user = await api.getJson('/users/1');
 } catch (error) {
-	if (error instanceof Error && error.name === 'HttpError') {
-		const httpError = error as unknown as HttpError;
-		console.error(httpError.statusCode);  // HTTP status code
-		console.error(httpError.statusText);  // HTTP status text
-		console.error(httpError.entity);      // parsed response body (if any)
-		console.error(httpError.url?.href);   // request URL
-		console.error(httpError.method);      // HTTP method used
-		console.error(httpError.timing);      // { start, end, duration } in ms
+	if (isHttpError(error)) {
+		console.error(error.statusCode);  // HTTP status code
+		console.error(error.statusText);  // HTTP status text
+		console.error(error.entity);      // parsed response body (if any)
+		console.error(error.url?.href);   // request URL
+		console.error(error.method);      // HTTP method used
+		console.error(error.timing);      // monotonic { start, end, duration } in ms
 	}
 }
 ```
@@ -691,33 +696,78 @@ Transportr.abortAll();
 
 ### XSRF/CSRF Protection
 
+XSRF protection reads a token cookie and attaches it as a request header. By default, tokens are only attached to **same-origin requests** to prevent exfiltration, and are omitted when `credentials: 'omit'` is set.
+
 ```typescript
-// Default: reads 'XSRF-TOKEN' cookie, sets 'X-XSRF-TOKEN' header
-await api.post('/data', { body: payload, xsrf: true });
+// Default: reads 'XSRF-TOKEN' cookie, sets 'X-XSRF-TOKEN' header (same-origin only)
+await api.post('/data', payload, { xsrf: true });
 
 // Custom cookie/header names
-await api.post('/data', {
-	body: payload,
+await api.post('/data', payload, {
 	xsrf: { cookieName: 'MY-CSRF', headerName: 'X-MY-CSRF' }
+});
+
+// Explicitly permit sending to trusted cross-origin endpoint
+await api.post('https://partner.api.com/data', payload, {
+	xsrf: { allowCrossOrigin: true }
+});
+```
+
+### Custom Fetch Injection
+
+Inject a custom `fetch` implementation (e.g., in Next.js/Remix/SvelteKit server-side renderers, test mocking harnesses, or Cloudflare Workers):
+
+```typescript
+const api = new Transportr('https://api.example.com');
+
+// Use custom fetch per-request
+const data = await api.getJson('/data', {
+	fetch: customFetchImplementation
 });
 ```
 
 ### Streaming
 
 ```typescript
-// Server-Sent Events (SSE)
+// Server-Sent Events (SSE) - LF, CRLF, and CR line endings, with a 1 MB event limit
 for await (const event of await api.getEventStream('/chat/completions', { body: { prompt } })) {
 	console.log(event.event, event.data);
 }
 
-// NDJSON (Newline Delimited JSON)
+// NDJSON (Newline Delimited JSON) - 1 MB maximum record limit
 interface LogEntry { ts: number; message: string; }
 for await (const entry of await api.getJsonStream<LogEntry>('/logs/stream')) {
 	processEntry(entry);
 }
 ```
 
+## Security & CSP Guidance
+
+### Content Dispatch vs. Explicit Execution
+- Generic request methods (`get()`, `request()`, `post()`, etc.) **never execute JavaScript or inject CSS** into the DOM, even if the server returns `text/javascript` or `text/css` content-types.
+- Explicit methods `getScript()` and `getStylesheet()` are provided specifically for intentional script and style loading. Use these only with trusted sources.
+
+### Content Security Policy (CSP)
+When using `getScript()` or `getStylesheet()` in a browser with a strict Content Security Policy (CSP), configure the policy for the actual resource and execution model. The loader supports a CSP `nonce`, integrity metadata, cross-origin mode, and referrer policy through the `elementAttributes` request option (e.g. `getScript(url, { elementAttributes: { nonce, integrity } })`), and settles with an `AbortError` if the request signal aborts or times out while the element is loading; a nonce is not a substitute for a trusted source policy, and allowing `blob:` alone does not establish an origin allowlist. `getScript()` removes its transient element and revokes its object URL after load or error. A successful stylesheet remains applied until its `dispose()` method is called.
+
+### Sanitization Policy
+All HTML and XML response helpers (`getHtml()`, `getXml()`, `getHtmlFragment()`) automatically run incoming text through **DOMPurify** before DOM parsing unless explicitly bypassed via `sanitizePreset: 'bypass'`.
+
+## Submodule Imports
+
+Modular entry points and constants are available as submodule imports:
+
+| Export Subpath | Description |
+|---|---|
+| `@d1g1tal/transportr` | Root entry point with the full client and built-in handlers |
+| `@d1g1tal/transportr/request-header` | Request header name constants |
+| `@d1g1tal/transportr/response-header` | Response header name constants |
+| `@d1g1tal/transportr/request-method` | Request method constants |
+| `@d1g1tal/transportr/content-type` | Content-type string constants |
+
 ### Progress Tracking
+
+Progress callbacks receive `{ loaded, total, percentage }`. Unknown totals use `null` for both `total` and `percentage`; compressed or otherwise incomparable encoded/decoded lengths also report unknown totals rather than a misleading percentage.
 
 ```typescript
 // Download progress
@@ -728,8 +778,7 @@ await api.getBlob('/large-file', {
 });
 
 // Upload progress
-await api.post('/upload', {
-	body: largeBlob,
+await api.post('/upload', largeBlob, {
 	onUploadProgress: ({ loaded, total, percentage }) => {
 		console.log(`Uploading: ${percentage}%`);
 	}
@@ -738,20 +787,25 @@ await api.post('/upload', {
 
 ### Safe Results (unwrap: false)
 
-Pass `unwrap: false` to get a `Result<T>` tuple instead of thrown errors. The tuple is `[true, data]` on success or `[false, HttpError]` on failure.
+Pass `unwrap: false` per request to get a `Result<T>` tuple instead of thrown errors. The tuple is `[true, data]` on success or `[false, Error]` on failure. `Result` errors are ordinary `Error` values by default; use `isHttpError()` before reading HTTP-specific fields such as `statusCode`.
 
 ```typescript
+import { Transportr, isHttpError } from '@d1g1tal/transportr';
+
 // Per-request
 const [ok, result] = await api.getJson('/users/1', { unwrap: false });
 if (ok) {
 	console.log(result); // typed as Json
-} else {
+} else if (isHttpError(result)) {
 	console.error(result.statusCode); // typed as HttpError
 }
 
-// Constructor-level default
-const safeApi = new Transportr('https://api.example.com', { unwrap: false });
-const [ok, data] = await safeApi.getJson('/data');
+// A non-literal flag safely exposes both runtime shapes.
+const unwrap = getUserPreference(); // boolean
+const resultOrData = await api.getJson('/users/1', { unwrap });
+if (Array.isArray(resultOrData) && resultOrData[0] === false) {
+	console.error(resultOrData[1]); // typed as Error
+}
 ```
 
 ### Concurrent Requests
@@ -780,12 +834,12 @@ const item = await api.getHtmlFragment('/partial', {}, '.item:first-child');
 
 ### FormData & Raw Bodies
 
-FormData, Blob, ArrayBuffer, ReadableStream, TypedArray, and URLSearchParams are sent as-is. The `Content-Type` header is automatically removed so the runtime can set it (e.g., multipart boundary for FormData).
+FormData, Blob, ArrayBuffer, ReadableStream, TypedArray, and URLSearchParams are sent as-is. FormData without an explicit `Content-Type` lets the runtime infer its multipart boundary. Explicit compatible raw-body `Content-Type` headers are preserved; streams are sent with the runtime's half-duplex request setting when supported.
 
 ```typescript
 const form = new FormData();
 form.append('file', fileBlob, 'photo.jpg');
-await api.post('/upload', { body: form });
+await api.post('/upload', form);
 ```
 
 ### Custom Content-Type Handlers
@@ -899,8 +953,7 @@ const api = new Transportr('https://api.example.com', {
 
 // Use as a content-type value
 const csvData = 'id,name\n1,Alice';
-await api.post('/upload', {
-	body: csvData,
+await api.post('/upload', csvData, {
 	headers: { [RequestHeader.CONTENT_TYPE]: ContentType.CSV }
 });
 ```
