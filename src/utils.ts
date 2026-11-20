@@ -100,32 +100,33 @@ export const isObject = <T = object>(value: unknown): value is T extends object 
 export const objectMerge = (...objects: Record<string, unknown>[]): Record<string, unknown> | undefined => {
 	// Early return for empty input
 	const length = objects.length;
+
 	if (length === 0) { return undefined }
 
-	// Early return for single object - just clone it
-	if (length === 1) {
-		const [ obj ] = objects;
-		if (!isObject(obj)) { return obj }
-		return deepClone(obj);
-	}
+	// A single non-object is returned as-is; a single object is cloned by the loop below.
+	if (length === 1 && !isObject(objects[0])) { return objects[0] }
 
 	const target = {} as Record<string, unknown>;
 
 	for (let s = 0, sLength = objects.length; s < sLength; s++) {
 		const source = objects[s]!;
+
 		if (!isObject(source)) { return undefined }
 
 		const keys = Object.keys(source);
+
 		for (let i = 0, length = keys.length; i < length; i++) {
 			const property = keys[i]!;
 			const sourceValue = source[property];
 			const targetValue = target[property];
+
 			if (Array.isArray(sourceValue)) {
 				// Handle arrays — source values come first, then unique target values.
 				if (Array.isArray(targetValue)) {
 					const merged: unknown[] = sourceValue.slice();
-					for (let j = 0, tLength = (targetValue as unknown[]).length; j < tLength; j++) {
+					for (let j = 0, length = targetValue.length; j < length; j++) {
 						const item = (targetValue as unknown[])[j];
+
 						if (!sourceValue.includes(item)) { merged.push(item) }
 					}
 					target[property] = merged;
@@ -133,8 +134,8 @@ export const objectMerge = (...objects: Record<string, unknown>[]): Record<strin
 					target[property] = sourceValue.slice();
 				}
 			} else if (isObject<Record<string, unknown>>(sourceValue)) {
-				// Handle plain objects using the isObject function — we already test targetValue.
-				target[property] = isObject<Record<string, unknown>>(targetValue) ? objectMerge(targetValue, sourceValue)! : deepClone(sourceValue);
+				// Recursing (not structuredClone) keeps functions and class instances by reference.
+				target[property] = isObject<Record<string, unknown>>(targetValue) ? objectMerge(targetValue, sourceValue)! : objectMerge(sourceValue)!;
 			} else {
 				// Primitive values and null/undefined.
 				target[property] = sourceValue;
@@ -144,24 +145,3 @@ export const objectMerge = (...objects: Record<string, unknown>[]): Record<strin
 
 	return target;
 };
-
-/**
- * Creates a deep clone of an object for better performance than spread operator in merge scenarios
- * @param object The object to clone
- * @returns The cloned object
- */
-function deepClone<T = Record<PropertyKey, unknown>>(object: T): T {
-	if (isObject<Record<PropertyKey, unknown>>(object)) {
-		const cloned: Record<PropertyKey, unknown> = {};
-		const keys = Object.keys(object);
-		for (let i = 0, length = keys.length, key; i < length; i++) {
-			key = keys[i]!;
-			cloned[key] = deepClone(object[key]);
-		}
-
-		return cloned as T;
-	}
-
-	// For other object types (Date, RegExp, etc.), return as-is
-	return object;
-}

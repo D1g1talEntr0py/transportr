@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { isRequestBodyMethod, isRawBody, getCookieValue, isString, isObject, objectMerge, serialize } from '../src/utils.js';
+import { isRequestBodyMethod, isRawBody, getCookieValue, isString, isObject, isArrayBuffer, objectMerge, serialize } from '../src/utils.js';
 
 describe('Utils', () => {
 	describe('isRequestBodyMethod', () => {
@@ -72,6 +72,14 @@ describe('Utils', () => {
 
 		it('should return false for null', () => {
 			expect(isRawBody(null)).toBe(false);
+		});
+	});
+
+	describe('isArrayBuffer', () => {
+		it('should distinguish ArrayBuffer values from typed views', () => {
+			expect(isArrayBuffer(new ArrayBuffer(4))).toBe(true);
+			expect(isArrayBuffer(new Uint8Array(4))).toBe(false);
+			expect(isArrayBuffer(new DataView(new ArrayBuffer(4)))).toBe(false);
 		});
 	});
 
@@ -325,6 +333,25 @@ describe('Utils', () => {
 			const cloned = objectMerge(original);
 			expect(cloned).toEqual({});
 			expect(cloned).not.toBe(original);
+		});
+
+		it('should keep functions and non-plain objects by reference', () => {
+			const delay = (): number => 5;
+			const hook = (): void => {};
+			const signal = new AbortController().signal;
+			const date = new Date(0);
+			const original = { retry: { delay }, hooks: { beforeRequest: [ hook ] }, nested: { signal, date } };
+
+			const cloned = objectMerge(original) as typeof original;
+			expect(cloned.retry.delay).toBe(delay);
+			expect(cloned.hooks.beforeRequest[0]).toBe(hook);
+			expect(cloned.nested.signal).toBe(signal);
+			expect(cloned.nested.date).toBe(date);
+			expect(cloned.retry).not.toBe(original.retry);
+
+			const merged = objectMerge({ timeout: 1 }, original) as typeof original;
+			expect(merged.retry.delay).toBe(delay);
+			expect(merged.nested.signal).toBe(signal);
 		});
 	});
 });
