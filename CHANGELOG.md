@@ -1,3 +1,31 @@
+# [6.0.0](https://github.com/D1g1talEntr0py/transportr/compare/v5.2.2...v6.0.0) (2026-12-23)
+
+* feat(api)!: add explicit response parsers and split optional entries ([ab3caf6](https://github.com/D1g1talEntr0py/transportr/commit/ab3caf6ac651c61de2fcc0e79f1f7ee6515ceafd))
+
+### Bug Fixes
+
+* **deps:** resolve five npm security advisories ([9b10e11](https://github.com/D1g1talEntr0py/transportr/commit/9b10e11116a79a3eca854330f5b1e2b8bf9ecebe))
+* **signal-controller:** notify listeners added after the signal aborts ([70bf636](https://github.com/D1g1talEntr0py/transportr/commit/70bf636bccfabd81ff91b3ef53e80aea5d25299b))
+* **test:** update path in ResponsePromise test to use '/echo' and verify request details ([2fc93fa](https://github.com/D1g1talEntr0py/transportr/commit/2fc93fa126135304afd7905947c329e6308a9bce))
+* **utils:** return the raw cookie value when URI decoding fails ([8a3c2b2](https://github.com/D1g1talEntr0py/transportr/commit/8a3c2b23c3f76c7062d8758e8fe9a832f5ed79dc))
+
+### Features
+
+* **exports:** add http-error, response-status and constants subpaths ([f9b3415](https://github.com/D1g1talEntr0py/transportr/commit/f9b34154579a3b89cc855199dc76812319f57a0f))
+* **requests:** add disposable responses and harden request lifecycle ([3aa66a4](https://github.com/D1g1talEntr0py/transportr/commit/3aa66a4a724c015242eda75ecee4792c730da4a4))
+
+### BREAKING CHANGES
+
+* Require Node.js 24 or later. Pass paths, bodies, and
+  options in fixed positions, using undefined for omitted arguments.
+  GET, POST, PUT, PATCH, and DELETE return a deferred ResponsePromise
+  with unknown automatic results. Select .json<T>() or another parser
+  before observing it, and replace unwrap with safe(). Import DOM
+  conveniences from @d1g1tal/transportr/dom and use explicit loaders for
+  scripts and stylesheets. Replace /iife/* imports with ESM exports or
+  load dist/iife files as classic scripts. Streams default to a 1 MiB
+  record limit, and abortAll() now rejects with status 499.
+
 ## [5.2.2](https://github.com/D1g1talEntr0py/transportr/compare/v5.2.1...v5.2.2) (2026-08-30)
 
 
