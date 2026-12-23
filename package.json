@@ -87,7 +87,7 @@
     "@d1g1tal/collections": "^5.0.1",
     "@d1g1tal/media-type": "^7.0.2",
     "@d1g1tal/subscribr": "^6.0.1",
-    "dompurify": "^3.4.18",
+    "dompurify": "^3.5.2",
     "evicting-cache": "^3.0.7"
   },
   "peerDependencies": {
