@@ -350,10 +350,13 @@ describe('ResponsePromise', () => {
 		});
 
 		it('accepts an undefined path with options', async () => {
-			const api = new Transportr(`${server.url}/json`);
+			const api = new Transportr(`${server.url}/echo`);
 
-			await expect(api.get(undefined, { headers: { 'x-test': '1' } })).resolves.toEqual(user);
-			expect(server.requests[0]?.headers['x-test']).toBe('1');
+			await expect(api.get(undefined, { headers: { 'x-test': '1' } })).resolves.toMatchObject({
+				pathname: '/echo',
+				method: 'GET',
+				headers: { 'x-test': '1' }
+			});
 		});
 	});
 });
