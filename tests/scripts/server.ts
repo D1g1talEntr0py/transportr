@@ -110,6 +110,11 @@ export const startTestServer = async (): Promise<TestServer> => {
 			if (pathname === '/script.js') { return send(response, 200, 'text/javascript', 'globalThis.__transportrScriptLoaded = true;') }
 			if (pathname === '/style.css') { return send(response, 200, 'text/css', 'body { color: red; }') }
 			if (pathname === '/image.png') { return send(response, 200, 'image/png', onePixelPng) }
+			// A JSON body served with a misleading text Content-Type.
+			if (pathname === '/mislabeled-json') { return send(response, 200, 'text/plain', JSON.stringify({ ok: true })) }
+			if (pathname === '/empty-json') { return send(response, 200, 'application/json', '') }
+			// Serves `body` with the verbatim `type` Content-Type, for content-type resolution characterization.
+			if (pathname === '/typed') { return send(response, 200, searchParams.get('type') ?? '', searchParams.get('body') ?? '') }
 
 			if (pathname === '/echo') {
 				const { method = 'GET', headers } = request;

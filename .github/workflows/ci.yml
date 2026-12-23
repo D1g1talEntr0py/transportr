@@ -63,6 +63,7 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm size
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm exec vitest run --project browser
       - run: pnpm exec vitest run --project unit --project integration --project browser --coverage

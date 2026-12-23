@@ -1,9 +1,8 @@
-import { RequestHeader } from '@src/request-header';
-import type { Subscription } from '@d1g1tal/subscribr';
-import type { ResponseStatus } from '@src/response-status';
-import type { ContentType } from '@src/content-type';
-import type { HttpError } from '@src/http-error';
-import type { HttpErrorOptions, Json, JsonPrimitive, JsonArray, JsonObject, JsonValue, JsonString, ResponseBody, RequestTiming, ServerSentEvent, TransferStatus, ProgressEventHandler, Result, RetryInfo } from '@src/@types/core';
+import { RequestHeader } from './request-header.js';
+import type { ResponseStatus } from './response-status.js';
+import type { ContentType } from './content-type.js';
+import type { HttpError } from './http-error.js';
+import type { HttpErrorOptions, Json, JsonPrimitive, JsonArray, JsonObject, JsonValue, JsonString, ResponseBody, RequestTiming, ServerSentEvent, TransferStatus, ProgressEventHandler, Result, RetryInfo } from './core.js';
 
 type Expand<T> = T extends infer U ? { [K in keyof U]: U[K] } : never;
 
@@ -16,7 +15,7 @@ interface DisposableResponse<T> extends TypedResponse<T> {
 	dispose: VoidFunction;
 }
 
-/** A parsed stream whose caller can explicitly release an unstarted or active stream. */
+/** A parsed stream whose caller can explicitly release an un-started or active stream. */
 type DisposableAsyncIterable<T> = AsyncIterable<T> & { dispose: VoidFunction };
 
 type RequestBody<T = Uint8Array> = Exclude<BodyInit, ReadableStream> | JsonObject | ReadableStream<T>;
@@ -46,7 +45,11 @@ type ResourceLoaderOptions = ElementAttributes & {
 };
 /** An applied stylesheet whose caller removes it and releases its object URL via `dispose()`. */
 type DisposableStylesheet = HTMLLinkElement & { dispose: VoidFunction };
-type ResponseHandler<T extends ResponseBody = ResponseBody> = (response: Response, options?: ResourceLoaderOptions) => Promise<T>;
+/**
+ * Decodes a response into a value. The optional `accept` metadata is sent as the request `Accept` header
+ * when the handler is selected with `ResponsePromise.as()`.
+ */
+type ResponseHandler<T = unknown> = ((response: Response, options?: ResourceLoaderOptions) => Promise<T>) & { readonly accept?: string };
 type RequestLifecycleEvent = keyof RequestEventDataMap;
 type RequestEventHandler = (event: Event, data: unknown) => void;
 type Entries<K, V> = Array<[K, V]>;
@@ -68,7 +71,12 @@ type TypedHeaders = {
 	[RequestHeader.CONTENT_TYPE]?: ContentType;
 };
 
-type EventRegistration = Subscription;
+type EventRegistration = {
+	eventName: string,
+	contextEventHandler: {
+		dispatch: (event: Event, data?: unknown) => void
+	}
+};
 type SanitizationPreset = 'strict' | 'balanced' | 'relaxed' | 'bypass';
 type SanitizationOptions = {
 	preset?: SanitizationPreset;
@@ -116,8 +124,6 @@ type RequestOptions = Expand<{
 	onDownloadProgress?: ProgressEventHandler;
 	/** Callback invoked with upload progress as the request body is sent. Requires ReadableStream request body support. */
 	onUploadProgress?: ProgressEventHandler;
-	/** When false, this request returns a Result tuple instead of throwing. */
-	unwrap?: boolean;
 	/** When false, the response body is not read into `HttpError.entity`. Defaults to true. */
 	captureErrorBody?: boolean;
 	/** Maximum UTF-8 byte prefix captured in `HttpError.entity`. Defaults to 65536; zero captures no bytes. */
@@ -190,7 +196,7 @@ type RetryConfiguration = Required<RetryOptions>;
 /** Maps request event names to their typed data payloads. */
 type RequestEventDataMap = {
 	configured: RequestConfiguration;
-	success: ResponseBody;
+	success: unknown;
 	error: HttpError;
 	aborted: undefined;
 	timeout: undefined;

@@ -1,6 +1,5 @@
-import { SetMultiMap } from '@d1g1tal/collections';
-import { SignalErrors, SignalEvents, abortEvent, timeoutEvent } from './constants.js';
-import type { AbortOptions, AbortEvent, AbortSignalEvent } from '@types';
+import { SignalErrors, SignalEvents, abortEvent, timeoutEvent } from './internal-constants.js';
+import type { AbortOptions, AbortEvent, AbortSignalEvent } from './index.js';
 
 /** Options for adding event listeners */
 const eventListenerOptions: AddEventListenerOptions = { once: true, passive: true };
@@ -9,7 +8,8 @@ const eventListenerOptions: AddEventListenerOptions = { once: true, passive: tru
 export class SignalController implements EventListenerObject {
 	readonly #abortSignal;
 	readonly #abortController = new AbortController();
-	readonly #events = new SetMultiMap<string, EventListenerOrEventListenerObject>();
+	readonly #timeoutTarget = new EventTarget();
+	readonly #events = new Map<string, Set<EventListenerOrEventListenerObject>>();
 
 	/**
 	 * Creates a new SignalController instance.
@@ -33,7 +33,7 @@ export class SignalController implements EventListenerObject {
 	 */
 	handleEvent({ target }: AbortSignalEvent): void {
 		if (SignalController.#isTimeout((target === null ? this.#abortSignal : target).reason)) {
-			this.#abortSignal.dispatchEvent(timeoutEvent());
+			this.#timeoutTarget.dispatchEvent(timeoutEvent());
 		}
 	}
 
@@ -66,12 +66,12 @@ export class SignalController implements EventListenerObject {
 	}
 
 	/**
-	 * Aborts the signal.
+	 * Aborts the signal with an `AbortError` DOMException reason, so fetch rejections carry an Error whose name maps to the aborted status.
 	 *
 	 * @param event The event to abort with
 	 */
 	abort(event: AbortEvent = abortEvent()): void {
-		this.#abortController.abort(event.detail?.cause);
+		this.#abortController.abort(new DOMException('The operation was aborted.', event.detail?.cause ?? SignalErrors.ABORT));
 	}
 
 	/**
@@ -81,7 +81,8 @@ export class SignalController implements EventListenerObject {
 	 */
 	destroy(): SignalController {
 		for (const [ type, eventListeners ] of this.#events) {
-			for (const eventListener of eventListeners) { this.#abortSignal.removeEventListener(type, eventListener, eventListenerOptions) }
+			const target = type === SignalEvents.TIMEOUT ? this.#timeoutTarget : this.#abortSignal;
+			for (const eventListener of eventListeners) { target.removeEventListener(type, eventListener, eventListenerOptions) }
 		}
 
 		this.#events.clear();
@@ -118,8 +119,13 @@ export class SignalController implements EventListenerObject {
 	 * @returns The SignalController
 	 */
 	#addEventListener(type: string, eventListener: EventListenerOrEventListenerObject) {
-		this.#abortSignal.addEventListener(type, eventListener, eventListenerOptions);
-		this.#events.add(type, eventListener);
+		const target = type === SignalEvents.TIMEOUT ? this.#timeoutTarget : this.#abortSignal;
+		target.addEventListener(type, eventListener, eventListenerOptions);
+		let eventListeners = this.#events.get(type);
+
+		if (eventListeners === undefined) { this.#events.set(type, eventListeners = new Set()) }
+
+		eventListeners.add(eventListener);
 
 		if (this.#abortSignal.aborted) {
 			const event = type === SignalEvents.ABORT ? abortEvent() : SignalController.#isTimeout(this.#abortSignal.reason) ? timeoutEvent() : undefined;
@@ -131,7 +137,7 @@ export class SignalController implements EventListenerObject {
 					eventListener.handleEvent(event);
 				}
 
-				this.#abortSignal.removeEventListener(type, eventListener, eventListenerOptions);
+				target.removeEventListener(type, eventListener, eventListenerOptions);
 			}
 		}
 
@@ -144,7 +150,8 @@ export class SignalController implements EventListenerObject {
 	 * @returns True if the reason is a TimeoutError DOMException.
 	 */
 	static #isTimeout(reason: unknown): boolean {
-		return reason instanceof DOMException && reason.name === SignalErrors.TIMEOUT;
+		return reason !== null && typeof reason === 'object' && 'name' in reason && reason.name === SignalErrors.TIMEOUT
+			&& (reason instanceof DOMException || Object.prototype.toString.call(reason) === '[object DOMException]');
 	}
 
 	/**

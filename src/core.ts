@@ -2,6 +2,7 @@
 type Function<P = any, R = unknown> = (...args: P[]) => R;
 
 // JSON types
+/* eslint-disable @typescript-eslint/no-explicit-any */
 type JsonPrimitive = string | number | boolean | null;
 type JsonArray<T = any> = T extends any ? Array<JsonValue<T>> : never;
 type JsonObject<T = any> = T extends any ? { [K in keyof T as JsonValue<T[K]> extends never ? never : K]: JsonValue<T[K]> } : Record<string, any>;

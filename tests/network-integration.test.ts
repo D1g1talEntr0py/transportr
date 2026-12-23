@@ -52,7 +52,7 @@ describe('Network Tests', () => {
 			recordLabel: 'Test Records'
 		};
 
-		const result = await transportr.post(postData) as { method: string, body: string, headers: Record<string, string> };
+		const result = await transportr.post(undefined, postData) as { method: string, body: string, headers: Record<string, string> };
 
 		expect(result.method).toBe('POST');
 		expect(JSON.parse(result.body)).toEqual(postData);

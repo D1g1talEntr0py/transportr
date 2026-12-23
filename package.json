@@ -19,15 +19,23 @@
     }
   ],
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.0.0"
   },
-  "packageManager": "pnpm@12.22.0",
+  "packageManager": "pnpm@12.30.1",
   "type": "module",
   "types": "./dist/transportr.d.ts",
   "exports": {
     ".": {
       "types": "./dist/transportr.d.ts",
       "import": "./dist/transportr.js"
+    },
+    "./dom": {
+      "types": "./dist/dom.d.ts",
+      "import": "./dist/dom.js"
+    },
+    "./stream": {
+      "types": "./dist/stream.d.ts",
+      "import": "./dist/stream.js"
     },
     "./http-error": {
       "types": "./dist/http-error.d.ts",
@@ -69,10 +77,11 @@
   ],
   "scripts": {
     "build": "tsbuild",
-    "build:release": "tsbuild --minify --force",
+    "build:release": "tsbuild --minify",
     "build:watch": "tsbuild --watch",
     "type-check": "tsbuild --noEmit",
     "lint": "eslint --flag unstable_native_nodejs_ts_config ./src",
+    "size": "pnpm run build:release && node --experimental-vm-modules --disable-warning=ExperimentalWarning ./tests/scripts/size.ts",
     "benchmark": "node ./tests/benchmarks/request-pipeline.ts",
     "test": "vitest run --project unit --project integration",
     "test:browser:setup": "playwright install chromium",
@@ -84,9 +93,7 @@
     "test:coverage:unit": "vitest run --project unit --coverage"
   },
   "dependencies": {
-    "@d1g1tal/collections": "^5.0.1",
     "@d1g1tal/media-type": "^7.0.2",
-    "@d1g1tal/subscribr": "^6.0.1",
     "dompurify": "^3.5.2",
     "evicting-cache": "^3.0.7"
   },
@@ -99,26 +106,27 @@
     }
   },
   "devDependencies": {
-    "@d1g1tal/tsbuild": "^3.1.0",
+    "@d1g1tal/tsbuild": "^4.0.3",
     "@eslint/js": "^10.0.1",
     "@types/jsdom": "^30.0.0",
-    "@types/node": "^26.6.6",
-    "@typescript/native": "npm:typescript@^7.0.2",
-    "@vitest/browser": "^5.1.1",
-    "@vitest/browser-playwright": "^5.1.1",
-    "@vitest/coverage-v8": "^5.1.1",
-    "@vitest/ui": "^5.1.1",
+    "@types/node": "^26.6.12",
+    "@vitest/browser": "^5.1.2",
+    "@vitest/browser-playwright": "^5.1.2",
+    "@vitest/coverage-v8": "^5.1.2",
+    "@vitest/ui": "^5.1.2",
     "@xmldom/xmldom": "^0.9.12",
-    "eslint": "^10.15.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-compat": "^7.0.2",
-    "eslint-plugin-jsdoc": "^65.4.12",
-    "globals": "^17.14.0",
-    "jsdom": "^31.0.1",
+    "eslint-plugin-es-x": "^10.1.0",
+    "eslint-plugin-jsdoc": "^65.9.2",
+    "globals": "^17.15.1",
+    "jsdom": "^31.3.0",
     "mitata": "^1.0.34",
-    "playwright": "^1.65.1",
-    "typescript": "npm:@typescript/typescript6@6.0.2",
-    "typescript-eslint": "^8.73.0",
-    "vitest": "^5.1.1"
+    "playwright": "^1.66.1",
+    "typescript": "^7.1.2",
+    "typescript-eslint": "^8.77.0",
+    "typescript6": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^5.1.2"
   },
   "browserslist": [
     "defaults and fully supports es6",

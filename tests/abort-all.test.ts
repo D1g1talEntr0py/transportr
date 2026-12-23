@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { HttpError } from '../src/http-error.js';
 import { Transportr } from '../src/transportr.js';
 import { startTestServer, type TestServer } from './scripts/server.js';
 
@@ -11,6 +12,7 @@ describe('Abort All', () => {
 	afterEach(() => {
 		server.reset();
 		Transportr.abortAll();
+		vi.restoreAllMocks();
 	});
 
 	it('should cancel all requests when abortAll is called', async () => {
@@ -40,8 +42,8 @@ describe('Abort All', () => {
 
 			const results = await Promise.allSettled(requests);
 
-			// All requests should be rejected due to abort
-			expect(results.every((result) => result.status === 'rejected')).toBe(true);
+			// All requests should be rejected with the aborted status
+			expect(results.every((result) => result.status === 'rejected' && (result.reason as HttpError).statusCode === 499)).toBe(true);
 
 			// The abort events should have been triggered
 			await vi.waitFor(() => expect(abortEventListener).toHaveBeenCalledTimes(3));
@@ -121,5 +123,36 @@ describe('Abort All', () => {
 
 		await expect(firstRequest).rejects.toThrow();
 		await expect(secondRequest).resolves.toBeDefined();
+	});
+
+	it('should abort a deferred request created in the same tick, through the normal abort path', async () => {
+		const transportr = new Transportr(server.url);
+		const abortListener = vi.fn();
+		const abortRegistration = Transportr.register(Transportr.RequestEvent.ABORTED, abortListener);
+
+		try {
+			const request = transportr.get('/json').json();
+			Transportr.abortAll();
+
+			await expect(request).rejects.toMatchObject({ statusCode: 499 });
+			expect(abortListener).toHaveBeenCalledOnce();
+			expect(server.requests).toHaveLength(0);
+		} finally {
+			Transportr.unregister(abortRegistration);
+		}
+	});
+
+	it('should abort only deferred requests owned by the instance, and not requests created afterwards', async () => {
+		const first = new Transportr(server.url);
+		const second = new Transportr(server.url);
+
+		const firstRequest = first.post('/echo', { a: 1 });
+		const secondRequest = second.get('/json');
+		first.abortAll();
+		const laterRequest = first.get('/json');
+
+		await expect(firstRequest).rejects.toMatchObject({ statusCode: 499 });
+		await expect(secondRequest).resolves.toEqual({ id: '1', firstName: 'Miles', lastName: 'Davis' });
+		await expect(laterRequest).resolves.toEqual({ id: '1', firstName: 'Miles', lastName: 'Davis' });
 	});
 });

@@ -36,19 +36,19 @@ describe('SignalController', () => {
 		expect(eventListener).toHaveBeenCalledTimes(1);
 	});
 
-	// The synthetic `timeout` event cannot be observed here: Vitest replaces the global Event,
-	// CustomEvent and DOMException with userland classes that Node's native AbortSignal rejects.
-	// Verified working against the built package in a plain Node process.
 	it('should abort with a TimeoutError reason when the timeout elapses', async () => {
 		const signalController = new SignalController({ timeout: 50 });
 		const abortListener = vi.fn();
+		const timeoutListener = vi.fn();
 
 		signalController.onAbort(abortListener);
+		signalController.onTimeout(timeoutListener);
 
 		expect(abortListener).toHaveBeenCalledTimes(0);
 
 		await vi.waitFor(() => expect(abortListener).toHaveBeenCalledTimes(1));
 
+		expect(timeoutListener).toHaveBeenCalledOnce();
 		expect(signalController.signal.aborted).toBe(true);
 		expect((signalController.signal.reason as Error).name).toBe('TimeoutError');
 	});
@@ -96,6 +96,16 @@ describe('SignalController', () => {
 		signalController.abort();
 
 		expect(listener).not.toHaveBeenCalled();
+	});
+
+	it('should track each callback once per event type', () => {
+		const signalController = new SignalController();
+		const listener = vi.fn();
+
+		signalController.onAbort(listener).onAbort(listener);
+		signalController.abort();
+
+		expect(listener).toHaveBeenCalledOnce();
 	});
 
 	it('should output the value of the toStringTag property as "[object SignalController]"', () => {
@@ -170,6 +180,19 @@ describe('SignalController', () => {
 			signalController.onTimeout(vi.fn<(event: Event) => void>());
 
 			expect(dispatchEvent).not.toHaveBeenCalled();
+		});
+
+		it('should not treat an ordinary error named TimeoutError as a timeout', () => {
+			const externalController = new AbortController();
+			const error = new Error('not a DOMException');
+			error.name = 'TimeoutError';
+			externalController.abort(error);
+			const signalController = new SignalController({ signal: externalController.signal });
+			const timeoutListener = vi.fn();
+
+			signalController.onTimeout(timeoutListener);
+
+			expect(timeoutListener).not.toHaveBeenCalled();
 		});
 
 		it('should abort when an external signal aborts and no timeout is configured', () => {

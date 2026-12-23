@@ -78,6 +78,26 @@ describe('All Complete Event', () => {
 		}
 	});
 
+	it('should dispatch timeout events for internal and caller timeout signals', async () => {
+		for (const options of [ { timeout: 10 }, { signal: AbortSignal.timeout(10) } ]) {
+			const transportr = new Transportr(server.url);
+			const globalTimeoutListener = vi.fn();
+			const instanceTimeoutListener = vi.fn();
+			const globalRegistration = Transportr.register(Transportr.RequestEvent.TIMEOUT, globalTimeoutListener);
+			const instanceRegistration = transportr.register(Transportr.RequestEvent.TIMEOUT, instanceTimeoutListener);
+
+			try {
+				await expect(transportr.getJson('/delay/100', options)).rejects.toMatchObject({ statusCode: 504 });
+
+				expect(globalTimeoutListener).toHaveBeenCalledOnce();
+				expect(instanceTimeoutListener).toHaveBeenCalledOnce();
+			} finally {
+				Transportr.unregister(globalRegistration);
+				transportr.unregister(instanceRegistration);
+			}
+		}
+	});
+
 	it('should follow lifecycle event order: configured -> success -> complete -> all-complete (LIFE-1)', async () => {
 		const transportr = new Transportr(server.url);
 		const eventOrder: string[] = [];

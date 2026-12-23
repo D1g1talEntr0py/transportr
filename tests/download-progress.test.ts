@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Transportr } from '../src/transportr.js';
-import type { TransferStatus } from '../src/@types/index.js';
+import type { TransferStatus } from '../src/index.js';
 
 describe('Download Progress', () => {
 	const mockFetch = vi.fn();

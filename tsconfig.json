@@ -10,15 +10,13 @@
 		"allowUnreachableCode": false,
 		"noImplicitOverride": true,
 		"noImplicitReturns": true,
-		"noUncheckedIndexedAccess": true,
 		"rootDir": "./src",
-		"lib": [ "ES2022", "DOM" ],
-		"module": "preserve",
-		"paths": { "@src/*": [ "./src/*" ], "@types": [ "./src/@types" ] }
+		"lib": [ "ES2024", "DOM" ],
+		"module": "preserve"
 	},
 	"include": [ "./src" ],
 	"tsbuild": {
 		"iife": true,
-		"noExternal": [ "@d1g1tal/collections", "@d1g1tal/media-type", "@d1g1tal/subscribr", "dompurify", "evicting-cache" ]
+		"noExternal": [ "@d1g1tal/media-type", "dompurify", "evicting-cache" ]
 	}
 }

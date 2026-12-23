@@ -2,9 +2,10 @@
 import { afterEach, describe, expect, it, beforeEach, vi } from 'vitest';
 import { MediaType } from '@d1g1tal/media-type';
 import { Transportr } from '../src/transportr.js';
+import { DomTransportr } from '../src/dom.js';
 import { HttpError } from '../src/http-error.js';
 import { ResponseStatus } from '../src/response-status.js';
-import type { RequestOptions } from '../src/@types/index.js';
+import type { RequestOptions } from '../src/index.js';
 
 describe('Transportr', () => {
 	const baseUrl = 'https://api.example.test/artists';
@@ -108,9 +109,8 @@ describe('Transportr', () => {
 				expect(promise).toBeInstanceOf(Promise);
 			});
 
-			it('should handle path as options', () => {
-				const promise = transportr.get({ searchParams: { id: '123' } }).catch(() => {});
-				expect(promise).toBeInstanceOf(Promise);
+			it('should reject options passed as the path', async () => {
+				await expect(transportr.get({ searchParams: { id: '123' } } as unknown as string)).rejects.toThrow(TypeError);
 			});
 		});
 
@@ -160,9 +160,8 @@ describe('Transportr', () => {
 				expect(promise).toBeInstanceOf(Promise);
 			});
 
-			it('should handle path as options', () => {
-				const promise = transportr.options({ timeout: 5000 }).catch(() => {});
-				expect(promise).toBeInstanceOf(Promise);
+			it('should reject options passed as the path', async () => {
+				await expect(transportr.options({ timeout: 5000 } as unknown as string)).rejects.toThrow(TypeError);
 			});
 		});
 
@@ -172,9 +171,8 @@ describe('Transportr', () => {
 				expect(promise).toBeInstanceOf(Promise);
 			});
 
-			it('should handle options as first parameter', () => {
-				const promise = transportr.request({ method: 'GET' }).catch(() => {});
-				expect(promise).toBeInstanceOf(Promise);
+			it('should reject options passed as the path', async () => {
+				await expect(transportr.request({ method: 'GET' } as unknown as string)).rejects.toThrow(TypeError);
 			});
 
 			it('should complete successful request and publish success event', async () => {
@@ -203,10 +201,10 @@ describe('Transportr', () => {
 	});
 
 	describe('Content-specific GET methods', () => {
-		let transportr: Transportr;
+		let transportr: DomTransportr;
 
 		beforeEach(() => {
-			transportr = new Transportr(baseUrl);
+			transportr = new DomTransportr(baseUrl);
 		});
 
 		afterEach(() => {
@@ -304,7 +302,7 @@ describe('Transportr', () => {
 
 				vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockResponse as unknown as Response);
 
-				const transportr = new Transportr('http://example.com');
+				const transportr = new DomTransportr('http://example.com');
 				await expect(transportr.getScript('/script.js')).rejects.toThrow("An error has occurred with your request to: '/script.js'");
 
 				expect(createObjectURLSpy).toHaveBeenCalled();
@@ -375,7 +373,7 @@ describe('Transportr', () => {
 
 				vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockResponse as unknown as Response);
 
-				const transportr = new Transportr('http://example.com');
+				const transportr = new DomTransportr('http://example.com');
 				await expect(transportr.getStylesheet('/style.css')).rejects.toThrow("An error has occurred with your request to: '/style.css'");
 
 				expect(createObjectURLSpy).toHaveBeenCalled();
@@ -394,7 +392,7 @@ describe('Transportr', () => {
 
 		describe('getImage', () => {
 			it('should return a promise', () => {
-				const promise = transportr.getImage('/test.jpg', { unwrap: false }).catch(() => {});
+				const promise = transportr.getImage('/test.jpg').catch(() => {});
 				expect(promise).toBeInstanceOf(Promise);
 			});
 		});
@@ -543,7 +541,7 @@ describe('Transportr', () => {
 					new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
 				);
 				const transportr = new Transportr(baseUrl);
-				return transportr.get({}).then(() => {
+				return transportr.get(undefined, {}).then(() => {
 					const lastCall = fetchSpy.mock.calls.at(-1)!;
 					expect(String(lastCall[0])).toBe(baseUrl);
 					fetchSpy.mockRestore();
@@ -1245,7 +1243,7 @@ describe('Edge Cases', () => {
 					new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
 				);
 				const transportr = new Transportr('http://example.com/api/');
-				return transportr.get({}).then(() => {
+				return transportr.get(undefined, {}).then(() => {
 					const lastCall = fetchSpy.mock.calls.at(-1)!;
 					const calledUrl = lastCall[0];
 					expect(String(calledUrl)).toBe('http://example.com/api/');
@@ -1664,8 +1662,8 @@ describe('Edge Cases', () => {
 
 				const transportr = new Transportr('http://example.com');
 				const [result1, result2] = await Promise.all([
-					transportr.get<{ cookie: string }>('/api/data', { dedupe: true, credentials: 'omit', headers: { cookie: 'session=a' } }),
-					transportr.get<{ cookie: string }>('/api/data', { dedupe: true, credentials: 'omit', headers: { cookie: 'session=b' } })
+					transportr.get('/api/data', { dedupe: true, credentials: 'omit', headers: { cookie: 'session=a' } }).json<{ cookie: string }>(),
+					transportr.get('/api/data', { dedupe: true, credentials: 'omit', headers: { cookie: 'session=b' } }).json<{ cookie: string }>()
 				]);
 
 				expect(fetchCount).toBe(2);
@@ -1684,8 +1682,8 @@ describe('Edge Cases', () => {
 
 				const transportr = new Transportr('http://example.com');
 				const [result1, result2] = await Promise.all([
-					transportr.get<{ auth: string }>('/api/data', { dedupe: true, credentials: 'omit', headers: { authorization: 'Bearer first' } }),
-					transportr.get<{ auth: string }>('/api/data', { dedupe: true, credentials: 'omit', headers: { authorization: 'Bearer second' } })
+					transportr.get('/api/data', { dedupe: true, credentials: 'omit', headers: { authorization: 'Bearer first' } }).json<{ auth: string }>(),
+					transportr.get('/api/data', { dedupe: true, credentials: 'omit', headers: { authorization: 'Bearer second' } }).json<{ auth: string }>()
 				]);
 
 				expect(fetchCount).toBe(2);
@@ -1777,6 +1775,9 @@ describe('Edge Cases', () => {
 					});
 				}));
 
+				/** Requests start on a later microtask, so wait for every queued consumer to join the shared fetch before cancelling. */
+				const joinSharedFetch = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 0) });
+
 				it('should let a cancelled follower settle promptly without affecting the leader or other followers', async () => {
 					let fetchCount = 0;
 					vi.spyOn(globalThis, 'fetch').mockImplementation((...args) => { fetchCount++; return abortAwareFetch(50)(...args) });
@@ -1789,7 +1790,8 @@ describe('Edge Cases', () => {
 					const otherFollower = transportr.get('/api/data', { dedupe: true, credentials: 'omit' });
 
 					// Cancel only the middle follower, well before the shared fetch's 50ms delay elapses.
-					queueMicrotask(() => followerController.abort());
+					await joinSharedFetch();
+					followerController.abort();
 
 					await expect(cancelledFollower).rejects.toMatchObject({ statusCode: 499 });
 					await expect(leader).resolves.toEqual({ id: 1 });
@@ -1807,7 +1809,8 @@ describe('Edge Cases', () => {
 					const leader = transportr.get('/api/data', { dedupe: true, credentials: 'omit', signal: leaderController.signal });
 					const follower = transportr.get('/api/data', { dedupe: true, credentials: 'omit' });
 
-					queueMicrotask(() => leaderController.abort());
+					await joinSharedFetch();
+					leaderController.abort();
 
 					await expect(leader).rejects.toMatchObject({ statusCode: 499 });
 					// The follower is unaffected by the leader's cancellation and still receives the real response
@@ -1828,12 +1831,31 @@ describe('Edge Cases', () => {
 					const consumerA = transportr.get('/api/data', { dedupe: true, credentials: 'omit', signal: controllerA.signal });
 					const consumerB = transportr.get('/api/data', { dedupe: true, credentials: 'omit', signal: controllerB.signal });
 
-					queueMicrotask(() => { controllerA.abort(); controllerB.abort() });
+					await joinSharedFetch();
+					controllerA.abort();
+					controllerB.abort();
 
 					await expect(consumerA).rejects.toMatchObject({ statusCode: 499 });
 					await expect(consumerB).rejects.toMatchObject({ statusCode: 499 });
 					expect(fetchCount).toBe(1);
 					expect(producerAborted).toBe(true);
+				});
+
+				it('should not let a consumer cancelled before it starts abort the shared fetch for later consumers', async () => {
+					let fetchCount = 0;
+					vi.spyOn(globalThis, 'fetch').mockImplementation((...args) => { fetchCount++; return abortAwareFetch(10)(...args) });
+
+					const transportr = new Transportr('http://example.com');
+					const cancelledController = new AbortController();
+
+					const cancelled = transportr.get('/api/data', { dedupe: true, credentials: 'omit', signal: cancelledController.signal });
+					const other = transportr.get('/api/data', { dedupe: true, credentials: 'omit' });
+					// Same tick as the calls, so the cancelled consumer has not reached the dedupe registry yet.
+					cancelledController.abort();
+
+					await expect(cancelled).rejects.toMatchObject({ statusCode: 499 });
+					await expect(other).resolves.toEqual({ id: 1 });
+					expect(fetchCount).toBe(1);
 				});
 			});
 		});
@@ -1971,7 +1993,7 @@ describe('Edge Cases', () => {
 				new Response('<html><body><div id="test">Hello</div></body></html>', { status: 200, headers: { 'content-type': 'text/html' } })
 			);
 
-			const transportr = new Transportr('http://example.com');
+			const transportr = new DomTransportr('http://example.com');
 			const doc = await transportr.getHtml('/page');
 			expect(doc).toBeDefined();
 			expect((doc as Document).querySelector).toBeDefined();
@@ -1982,7 +2004,7 @@ describe('Edge Cases', () => {
 				new Response('<html><body><div id="test">Hello</div></body></html>', { status: 200, headers: { 'content-type': 'text/html' } })
 			);
 
-			const transportr = new Transportr('http://example.com');
+			const transportr = new DomTransportr('http://example.com');
 			const el = await transportr.getHtml('/page', {}, '#test');
 			expect(el).toBeDefined();
 			expect((el as Element).textContent).toBe('Hello');
@@ -1993,7 +2015,7 @@ describe('Edge Cases', () => {
 				new Response('<html><body><div>No match</div></body></html>', { status: 200, headers: { 'content-type': 'text/html' } })
 			);
 
-			const transportr = new Transportr('http://example.com');
+			const transportr = new DomTransportr('http://example.com');
 			const el = await transportr.getHtml('/page', {}, '#nonexistent');
 			expect(el).toBeNull();
 		});
@@ -2003,7 +2025,7 @@ describe('Edge Cases', () => {
 				new Response('<div class="item">Fragment item</div><div class="other">Other</div>', { status: 200, headers: { 'content-type': 'text/html' } })
 			);
 
-			const transportr = new Transportr('http://example.com');
+			const transportr = new DomTransportr('http://example.com');
 			const el = await transportr.getHtmlFragment('/fragment', {}, '.item');
 			expect(el).toBeDefined();
 			expect((el as Element).textContent).toBe('Fragment item');

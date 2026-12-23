@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { Transportr } from '../src/transportr.js';
+import { DomTransportr } from '../src/dom.js';
 import { HttpError } from '../src/http-error.js';
 import { startTestServer, type TestServer } from './scripts/server.js';
 
@@ -9,11 +9,11 @@ const execFileAsync = promisify(execFile);
 
 describe('Environment-specific method behavior in Node.js', () => {
 	let server: TestServer;
-	let transportr: Transportr;
+	let transportr: DomTransportr;
 
 	beforeAll(async () => {
 		server = await startTestServer();
-		transportr = new Transportr(server.url);
+		transportr = new DomTransportr(server.url);
 	});
 
 	afterAll(async () => { await server.close() });

@@ -1,14 +1,15 @@
-import { MediaType } from '@d1g1tal/media-type';
-import { Subscribr } from '@d1g1tal/subscribr';
-import { EvictingCache } from 'evicting-cache';
 import { HttpError } from './http-error';
 import { RequestOperation } from './request-operation';
+import { ResponsePromise } from './response-promise';
+import { EventBus } from './event-bus.js';
 import { ResponseStatus } from './response-status';
 import { SignalController } from './signal-controller.js';
-import { isRequestBodyMethod, isRawBody, getCookieValue, isString, isArrayBuffer, isObject, objectMerge, serialize } from './utils';
-import { handleText, handleScript, handleCss, handleJson, handleBlob, handleImage, handleBuffer, handleReadableStream, handleXml, handleHtml, getXmlHandlerForPreset, getHtmlHandlerForPreset, getHtmlFragmentHandlerForPreset, handleEventStream, handleNdjsonStream } from './response-handlers';
-import { RequestCachingPolicy, RequestEvent, SignalErrors, XSRF_COOKIE_NAME, XSRF_HEADER_NAME, aborted, defaultMediaType, defaultOrigin, internalServerError, DefaultContentType, retryBackoffFactor, retryDelay, retryMethods, retryStatusCodes, timedOut } from './constants';
-import type { ProgressEventHandler } from '@src/@types/core';
+import { isRequestBodyMethod, isRawBody, getCookieValue, isString, isArrayBuffer, isObject, objectMerge, serialize, unlessAborted } from './utils';
+import { handleText, handleJson, handleReadableStream, lazyHandleHtml, lazyHandleXml, lazyHandleImage } from './response-handlers';
+import { RequestCachingPolicy, RequestEvent, SignalErrors, XSRF_COOKIE_NAME, XSRF_HEADER_NAME, aborted, defaultContentTypeHeader, defaultOrigin, internalServerError, DefaultContentType, retryBackoffFactor, retryDelay, retryMethods, retryStatusCodes, timedOut } from './internal-constants.js';
+import type * as ContentTypeResolver from './content-type-resolver.js';
+import type * as StreamParsers from './stream.js';
+import type { ProgressEventHandler } from './core.js';
 import type {
 	RequestBody,
 	RequestBodyMethod,
@@ -23,7 +24,6 @@ import type {
 	TypedResponse,
 	DisposableResponse,
 	DisposableAsyncIterable,
-	DisposableStylesheet,
 	Json,
 	Entries,
 	HookOptions,
@@ -36,15 +36,13 @@ import type {
 	ServerSentEvent,
 	RequestEventDataMap,
 	TypedRequestEventHandler,
-	Result,
 	BeforeRequestHook,
 	AfterResponseHook,
 	BeforeErrorHook,
-	SanitizationOptions,
 	ContentType,
 	BufferableRequestBody,
 	Expand
-} from '@types';
+} from './index.js';
 
 declare function fetch<R = unknown>(input: RequestInfo | URL, requestOptions?: RequestOptions): Promise<TypedResponse<R>>;
 
@@ -55,25 +53,19 @@ type HookCount = {
 	beforeError: number
 };
 
-type StreamResponseHandler<T> = (response: Response, options: { maxRecordBytes: number }) => AsyncIterable<T>;
-type RequestUnwrapOptions<Unwrap extends boolean> = Expand<RequestOptions & (Unwrap extends false ? { unwrap: false } : { unwrap?: true })>;
-type RequestReturn<T, Options extends RequestOptions> = Options extends { unwrap: false } ? Result<T> : Options extends { unwrap: true } ? T : T | Result<T>;
+/** Picks a stream parser from the lazily loaded stream module, bounded by the request's record limit. */
+type StreamParserSelector<T> = (parsers: typeof StreamParsers, maxRecordBytes: number) => ResponseHandler<AsyncIterable<T>>;
 
 /** Owns a resolved request configuration and the resources that manage its lifecycle. */
-type RequestExecutionConfiguration = {
-	signalController: SignalController,
-	operation: RequestOperation,
-	configuration: RequestConfiguration
-};
+type RequestExecutionConfiguration = { signalController: SignalController, operation: RequestOperation, configuration: RequestConfiguration };
+
+type ExecutedRequest = { execution: RequestExecutionConfiguration, response: Response };
 
 /** Caller-supplied defaults applied to each request from a Transportr instance. */
-type DefaultRequestOptions = Expand<RequestOptions & { unwrap?: never }>;
+type DefaultRequestOptions = RequestOptions;
 
 /** Stored instance defaults after header and search-parameter inputs have been normalized. */
-type DefaultRequestConfiguration = Expand<DefaultRequestOptions & {
-	headers: Headers,
-	searchParams: URLSearchParams
-}>;
+type DefaultRequestConfiguration = Expand<DefaultRequestOptions & { headers: Headers, searchParams: URLSearchParams }>;
 
 /**
  * A single shared in-flight dedupe entry. `controller` drives the underlying producer fetch and is only
@@ -81,38 +73,10 @@ type DefaultRequestConfiguration = Expand<DefaultRequestOptions & {
  * the same signal as any individual consumer's own (per-call) signal, so one consumer's cancellation never
  * settles or aborts another consumer's wait, while every consumer's cancellation still reaches the producer.
  */
-type DedupeEntry = {
-	promise: Promise<Response>,
-	controller: AbortController,
-	refCount: number,
-	settled: boolean
-};
+type DedupeEntry = { promise: Promise<Response>, controller: AbortController, refCount: number, settled: boolean };
 
 /** Maximum delay accepted by browser and Node timers without silent clamping. */
 const maxTimerDelay = 2_147_483_647;
-
-/**
- * Resolves an effective sanitization policy.
- *
- * Precedence:
- * request sanitization > request sanitizePreset > instance sanitization > instance sanitizePreset > strict.
- * @param requestOptions Request-level options for the current call.
- * @param instanceOptions Instance-level default request options.
- * @returns The resolved sanitization policy.
- */
-const resolveSanitizationOptions = (requestOptions: RequestOptions | undefined, instanceOptions: RequestOptions): SanitizationOptions => {
-	const requestSanitization = requestOptions?.sanitization;
-	const instanceSanitization = instanceOptions.sanitization;
-	const allowStyles: boolean | undefined = requestSanitization?.allowStyles ?? instanceSanitization?.allowStyles;
-
-	return {
-		preset: requestOptions?.sanitization?.preset ?? requestOptions?.sanitizePreset ?? instanceSanitization?.preset ?? instanceOptions.sanitizePreset ?? 'strict',
-		preserveTemplateScripts: requestSanitization?.preserveTemplateScripts ?? instanceSanitization?.preserveTemplateScripts,
-		templateScriptTypes: requestSanitization?.templateScriptTypes ?? instanceSanitization?.templateScriptTypes,
-		allowScripts: requestSanitization?.allowScripts ?? instanceSanitization?.allowScripts,
-		allowStyles
-	};
-};
 
 /**
  * Generates a record with property keys mapped to values of type K.
@@ -129,23 +93,33 @@ export class Transportr {
 	/** Pre-built Headers template for methods that strip Content-Type (GET/HEAD/OPTIONS/etc.). Cloned per request. Rebuilt by `configure()` when defaults change. */
 	#noBodyHeadersTemplate: Headers;
 	#ownedOperations = new Set<RequestOperation>();
+	/** Incremented by instance `abortAll()` so deferred requests created before the call start already aborted. */
+	#abortGeneration = 0;
 	readonly #baseUrl: URL;
 	readonly #origin: string;
 	readonly #options: DefaultRequestConfiguration;
-	readonly #subscribr = new Subscribr();
+	readonly #eventBus = new EventBus();
 	readonly #hooks: Required<HookOptions> = { beforeRequest: [], afterResponse: [], beforeError: [] };
 	/** Aggregate count of hooks registered on this instance — zero phases are skipped without array allocation. */
 	readonly #hookCount: HookCount = { beforeRequest: 0, afterResponse: 0, beforeError: 0 };
 	/** Per-event subscription counts on this instance — used to skip publish() entirely when no listeners exist. */
 	readonly #subCounts = generateRecord();
-	static #globalSubscribr = new Subscribr();
+	static #globalEventBus = new EventBus();
 	static #globalHooks: Required<HookOptions> = { beforeRequest: [], afterResponse: [], beforeError: [] };
+	/** The Content-Type resolver (media type parsing, matching and caches), once loaded. */
+	static #contentTypeResolver: typeof ContentTypeResolver | undefined;
+	/** The pending Content-Type resolver load. A failed load is not cached. */
+	static #contentTypeResolverLoad: Promise<typeof ContentTypeResolver> | undefined;
+	/** The SSE/NDJSON parser module, loaded on the first stream request. A failed load is not cached. */
+	static #streamParsers: Promise<typeof StreamParsers> | undefined;
 	/** Aggregate count of registered global hooks — zero means we skip the entire global-hook loop. */
 	static readonly #globalHookCount: HookCount = { beforeRequest: 0, afterResponse: 0, beforeError: 0 };
 	/** Per-event subscription counts on the global subscribr — mirrors `subCounts` per instance. */
 	static #globalSubCounts = generateRecord();
 	static readonly #signalControllers = new Set<SignalController>();
 	static readonly #operations = new Set<RequestOperation>();
+	/** Incremented by static `abortAll()` so deferred requests created before the call start already aborted. */
+	static #globalAbortGeneration = 0;
 	/** Map of in-flight deduplicated requests keyed by method, URL, credentials mode, and effective headers. */
 	static readonly #inflightRequests = new Map<string, DedupeEntry>();
 	/**
@@ -156,22 +130,14 @@ export class Transportr {
 	static readonly #dedupeIgnoredHeaderNames = new Set([ 'accept-encoding', 'connection', 'user-agent', 'date', 'content-length', 'te', 'keep-alive', 'upgrade', 'via', 'host' ]);
 	/** Cached config for the common "no retry" case (retry === undefined) */
 	static readonly #noRetryConfig: RetryConfiguration = { limit: 0, statusCodes: [], methods: [], delay: retryDelay, backoffFactor: retryBackoffFactor };
-	/** Cache for parsed MediaType instances to avoid re-parsing the same content-type strings */
-	static readonly #mediaTypeCache = new EvictingCache<string, MediaType>(100);
-	/** Cache mapping raw response Content-Type header strings to their resolved ResponseHandler (or null when no handler matches). */
-	static readonly #handlerResolutionCache = new EvictingCache<string, ResponseHandler<ResponseBody> | null>(100);
-	static readonly #contentTypeHandlers: Entries<ContentType, ResponseHandler<ResponseBody>> = [
+	static readonly #contentTypeHandlers: Entries<ContentType, ResponseHandler> = [
 		[ DefaultContentType.TEXT, handleText ],
 		[ DefaultContentType.JSON, handleJson ],
 		[ DefaultContentType.BIN, handleReadableStream ],
-		[ DefaultContentType.HTML, handleHtml ],
-		[ DefaultContentType.XML, handleXml ],
-		[ DefaultContentType.PNG, handleImage ]
+		[ DefaultContentType.HTML, lazyHandleHtml ],
+		[ DefaultContentType.XML, lazyHandleXml ],
+		[ DefaultContentType.PNG, lazyHandleImage ]
 	];
-
-	static {
-		Transportr.#mediaTypeCache.put(defaultMediaType.toString(), defaultMediaType);
-	}
 
 	/**
 	 * Create a new Transportr instance with the provided location or origin and context path.
@@ -182,11 +148,9 @@ export class Transportr {
 	constructor(url: URL | string | DefaultRequestOptions = defaultOrigin, options: DefaultRequestOptions = {}) {
 		if (isObject(url)) { [ url, options ] = [ defaultOrigin, url ] }
 
-		const { unwrap: _unwrap, ...instanceOptions } = options;
-
 		this.#baseUrl = Transportr.#getBaseUrl(url);
 		this.#origin = this.#baseUrl.origin;
-		this.#options = Transportr.#createOptions(instanceOptions, Transportr.#defaultRequestOptions);
+		this.#options = Transportr.#createOptions(options, Transportr.#defaultRequestOptions);
 		// Pre-build a Headers template for methods that drop Content-Type (GET/HEAD/OPTIONS/etc.).
 		this.#noBodyHeadersTemplate = new Headers(this.#options.headers);
 		this.#noBodyHeadersTemplate.delete('content-type');
@@ -241,7 +205,7 @@ export class Transportr {
 		body: undefined,
 		cache: RequestCachingPolicy.NO_STORE,
 		credentials: Transportr.CredentialsPolicy.SAME_ORIGIN,
-		headers: new Headers({ 'content-type': defaultMediaType.toString(), accept: defaultMediaType.toString() }),
+		headers: new Headers({ 'content-type': defaultContentTypeHeader, accept: defaultContentTypeHeader }),
 		searchParams: undefined,
 		integrity: undefined,
 		keepalive: undefined,
@@ -276,7 +240,7 @@ export class Transportr {
 	 * @returns A new {@link EventRegistration} instance.
 	 */
 	static register(event: RequestEvent, handler: RequestEventHandler, context?: unknown): EventRegistration {
-		const registration = Transportr.#globalSubscribr.subscribe(event, handler, { context });
+		const registration = Transportr.#globalEventBus.register(event, handler, context);
 		Transportr.#globalSubCounts[event] = (Transportr.#globalSubCounts[event] ?? 0) + 1;
 
 		return registration;
@@ -289,7 +253,7 @@ export class Transportr {
 	 * @returns True if the {@link EventRegistration} was removed, false otherwise.
 	 */
 	static unregister(eventRegistration: EventRegistration): boolean {
-		const removed = Transportr.#globalSubscribr.unsubscribe(eventRegistration);
+		const removed = Transportr.#globalEventBus.unregister(eventRegistration);
 
 		if (removed) {
 			const event = eventRegistration.eventName;
@@ -311,20 +275,22 @@ export class Transportr {
 	 * This will also clear the {@link Transportr#signalControllers} set.
 	 */
 	static abortAll(): void {
-		for (const operation of this.#operations) { operation.abort() }
+		Transportr.#globalAbortGeneration++;
+		for (const operation of Transportr.#operations) { operation.abort() }
 	}
 
 	/** Aborts and releases all operations owned by this client instance. */
 	abortAll(): void {
+		this.#abortGeneration++;
 		for (const operation of this.#ownedOperations) { operation.abort() }
 	}
 
 	/**
 	 * Executes multiple requests concurrently and resolves when all complete.
-	 * @param requests An array of promises from Transportr request methods.
+	 * @param requests An array of promises or pending responses from Transportr request methods.
 	 * @returns A promise resolving to an array of all results.
 	 */
-	static all<T extends readonly Promise<unknown>[]>(requests: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+	static all<T extends readonly PromiseLike<unknown>[] | []>(requests: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
 		return Promise.all(requests);
 	}
 
@@ -342,14 +308,14 @@ export class Transportr {
 	 * ]);
 	 * ```
 	 */
-	static async race<T>(requests: ReadonlyArray<(signal: AbortSignal) => Promise<T>>): Promise<T> {
+	static async race<T>(requests: ReadonlyArray<(signal: AbortSignal) => PromiseLike<T>>): Promise<T> {
 		const controllers: AbortController[] = [];
 
-		const promises = new Array<Promise<T>>(requests.length);
+		const promises = new Array<PromiseLike<T>>(requests.length);
 		for (let i = 0, length = requests.length; i < length; i++) {
 			const controller = new AbortController();
 			controllers.push(controller);
-			promises[i] = requests[i]!(controller.signal);
+			promises[i] = requests[i](controller.signal);
 		}
 
 		try {
@@ -371,7 +337,7 @@ export class Transportr {
 		// Prepend so custom handlers take priority over built-in ones
 		Transportr.#contentTypeHandlers.unshift([ contentType, handler ]);
 		// Invalidate the resolution cache so previously cached lookups can pick up the new handler.
-		Transportr.#handlerResolutionCache.clear();
+		Transportr.#contentTypeResolver?.clearResolvedHandlers();
 	}
 
 	/**
@@ -385,7 +351,7 @@ export class Transportr {
 		if (index === -1) { return false }
 
 		Transportr.#contentTypeHandlers.splice(index, 1);
-		Transportr.#handlerResolutionCache.clear();
+		Transportr.#contentTypeResolver?.clearResolvedHandlers();
 
 		return true;
 	}
@@ -423,7 +389,7 @@ export class Transportr {
 	static unregisterAll(): void {
 		Transportr.abortAll();
 		for (const entry of Transportr.#inflightRequests.values()) { entry.controller.abort(new DOMException('The operation was aborted.', 'AbortError')) }
-		Transportr.#globalSubscribr = new Subscribr();
+		Transportr.#globalEventBus = new EventBus();
 		Transportr.#globalSubCounts = generateRecord();
 		Transportr.clearHooks();
 		Transportr.#inflightRequests.clear();
@@ -456,7 +422,7 @@ export class Transportr {
 	 * @returns An object that can be used to remove the event handler.
 	 */
 	register(event: RequestEvent, handler: RequestEventHandler, context?: unknown): EventRegistration {
-		const registration = this.#subscribr.subscribe(event, handler, { context });
+		const registration = this.#eventBus.register(event, handler, context);
 		this.#subCounts[event] = (this.#subCounts[event] ?? 0) + 1;
 		return registration;
 	}
@@ -468,7 +434,7 @@ export class Transportr {
 	 * @returns True if the {@link EventRegistration} was removed, false otherwise.
 	 */
 	unregister(eventRegistration: EventRegistration): boolean {
-		const removed = this.#subscribr.unsubscribe(eventRegistration);
+		const removed = this.#eventBus.unregister(eventRegistration);
 		if (removed) {
 			const event = eventRegistration.eventName;
 			const next = (this.#subCounts[event] ?? 1) - 1;
@@ -518,7 +484,7 @@ export class Transportr {
 	 * @param options The options to apply. Accepts the same shape as the constructor.
 	 * @returns This instance for method chaining.
 	 */
-	configure({ headers, searchParams, hooks, unwrap: _unwrap, ...options }: DefaultRequestOptions): this {
+	configure({ headers, searchParams, hooks, ...options }: DefaultRequestOptions): this {
 		if (headers) {
 			Transportr.#mergeHeaders(this.#options.headers, headers);
 			// Header defaults changed — rebuild the no-body Content-Type-stripped template used by the fast path.
@@ -542,185 +508,106 @@ export class Transportr {
 	 */
 	destroy(): void {
 		this.clearHooks();
-		this.#subscribr.destroy();
+		this.#eventBus.destroy();
 
 		for (const k in this.#subCounts) { delete this.#subCounts[k] }
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	get<T extends ResponseBody = ResponseBody>(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	get<T extends ResponseBody = ResponseBody>(path: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	/** Throws on failure and resolves to the response body when unwrapping is enabled. */
-	get<T extends ResponseBody = ResponseBody>(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	/** Throws on failure and resolves to the response body when unwrapping is enabled. */
-	get<T extends ResponseBody = ResponseBody>(path?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	/** Returns either a response body or a Result tuple when unwrap is dynamic. */
-	get<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
-	/** Returns either a response body or a Result tuple when unwrap is dynamic. */
-	get<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
 	/**
-	 * This function returns a promise that resolves to the result of a request to the specified path with
-	 * the specified options, where the method is GET.
+	 * Sends a GET request. Awaiting the result resolves to the body decoded from the response Content-Type (typed `unknown`).
+	 * Select a decoder synchronously to choose how the body is read and to send a matching `Accept` header.
 	 *
-	 * @async
 	 * @param path The path to the resource you want to get.
 	 * @param options The options for the request.
-	 * @returns A promise that resolves to the response of the request.
+	 * @returns The pending response, which can be awaited directly or decoded with `json()`, `text()`, `blob()`, `arrayBuffer()`, `stream()` or `as()`.
+	 * @example
+	 * ```typescript
+	 * const users = await api.get('/users').json<User[]>();
+	 * const body = await api.get('/status'); // unknown, decoded by Content-Type
+	 * ```
 	 */
-	async get<T extends ResponseBody = ResponseBody>(path?: string | RequestOptions, options?: RequestOptions): Promise<T | undefined | Result<T | undefined>> {
-		return this.#get<T>(path, options);
+	get(path?: string, options?: RequestOptions): ResponsePromise {
+		return this.#respond(path, options, { method: 'GET', body: undefined });
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	post<T extends ResponseBody = ResponseBody>(path: string | undefined, body: RequestBody, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	post<T extends ResponseBody = ResponseBody>(body: RequestBody, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	/** Throws on failure and resolves to the response body when unwrapping is enabled. */
-	post<T extends ResponseBody = ResponseBody>(path: string | undefined, body?: RequestBody, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	post<T extends ResponseBody = ResponseBody>(body: RequestBody, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	/** Returns either a response body or a Result tuple when unwrap is dynamic. */
-	post<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(path: string | undefined, body: RequestBody, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
-	post<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(body: RequestBody, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
 	/**
-	 * This function makes a POST request to the given path with the given body and options.
+	 * Sends a POST request with the given body.
 	 *
-	 * @async
-	 * @template T The expected response type (defaults to ResponseBody)
 	 * @param path The path to the endpoint you want to call.
 	 * @param body The body of the request.
 	 * @param options The options for the request.
-	 * @returns A promise that resolves to the response body.
+	 * @returns The pending response, which can be awaited directly or decoded with a selected decoder.
 	 */
-	async post<T extends ResponseBody = ResponseBody>(path?: string | RequestBody, body?: RequestBody | RequestOptions, options?: RequestOptions): Promise<T | undefined | Result<T | undefined>> {
-		return this.#executeBodyMethod<T>('POST', path, body, options);
+	post(path?: string, body?: RequestBody, options?: RequestOptions): ResponsePromise {
+		return this.#respondWithBody('POST', path, body, options);
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	put<T extends ResponseBody = ResponseBody>(path: string | undefined, body: RequestBody, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	put<T extends ResponseBody = ResponseBody>(body: RequestBody, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	put<T extends ResponseBody = ResponseBody>(path: string | undefined, body?: RequestBody, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	put<T extends ResponseBody = ResponseBody>(body: RequestBody, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	put<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(path: string | undefined, body: RequestBody, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
-	put<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(body: RequestBody, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
 	/**
-	 * This function returns a promise that resolves to the result of a request to the specified path with
-	 * the specified options, where the method is PUT.
+	 * Sends a PUT request with the given body.
 	 *
-	 * @async
-	 * @template T The expected response type (defaults to ResponseBody)
 	 * @param path The path to the endpoint you want to call.
 	 * @param body The body of the request.
 	 * @param options The options for the request.
-	 * @returns The return value of the #request method.
+	 * @returns The pending response, which can be awaited directly or decoded with a selected decoder.
 	 */
-	async put<T extends ResponseBody = ResponseBody>(path?: string | RequestBody, body?: RequestBody | RequestOptions, options?: RequestOptions): Promise<T | undefined | Result<T | undefined>> {
-		return this.#executeBodyMethod<T>('PUT', path, body, options);
+	put(path?: string, body?: RequestBody, options?: RequestOptions): ResponsePromise {
+		return this.#respondWithBody('PUT', path, body, options);
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	patch<T extends ResponseBody = ResponseBody>(path: string | undefined, body: RequestBody, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	patch<T extends ResponseBody = ResponseBody>(body: RequestBody, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	patch<T extends ResponseBody = ResponseBody>(path: string | undefined, body?: RequestBody, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	patch<T extends ResponseBody = ResponseBody>(body: RequestBody, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	patch<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(path: string | undefined, body: RequestBody, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
-	patch<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(body: RequestBody, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
 	/**
-	 * It takes a path and options, and returns a request with the method set to PATCH.
+	 * Sends a PATCH request with the given body.
 	 *
-	 * @async
-	 * @template T The expected response type (defaults to ResponseBody)
-	 * @param path The path to the endpoint you want to hit.
+	 * @param path The path to the endpoint you want to call.
 	 * @param body The body of the request.
 	 * @param options The options for the request.
-	 * @returns A promise that resolves to the response of the request.
+	 * @returns The pending response, which can be awaited directly or decoded with a selected decoder.
 	 */
-	async patch<T extends ResponseBody = ResponseBody>(path?: string | RequestBody, body?: RequestBody | RequestOptions, options?: RequestOptions): Promise<T | undefined | Result<T | undefined>> {
-		return this.#executeBodyMethod<T>('PATCH', path, body, options);
+	patch(path?: string, body?: RequestBody, options?: RequestOptions): ResponsePromise {
+		return this.#respondWithBody('PATCH', path, body, options);
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	delete<T extends ResponseBody = ResponseBody>(path: string | undefined, body: RequestBody, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	delete<T extends ResponseBody = ResponseBody>(body: RequestBody, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	delete<T extends ResponseBody = ResponseBody>(path?: string | RequestBody, body?: RequestBody | RequestUnwrapOptions<true>, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	delete<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(path: string | undefined, body: RequestBody, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
-	delete<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(body: RequestBody, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
 	/**
-	 * It takes a path and options, and returns a request with the method set to DELETE.
+	 * Sends a DELETE request with an optional body.
 	 *
-	 * @async
-	 * @param path The path to the resource you want to access.
+	 * @param path The path to the resource you want to delete.
 	 * @param body The body of the request.
 	 * @param options The options for the request.
-	 * @returns The result of the request.
+	 * @returns The pending response, which can be awaited directly or decoded with a selected decoder.
 	 */
-	async delete<T extends ResponseBody = ResponseBody>(path?: string | RequestBody, body?: RequestBody | RequestOptions, options?: RequestOptions): Promise<T | undefined | Result<T | undefined>> {
-		return this.#executeBodyMethod<T>('DELETE', path, body, options);
+	delete(path?: string, body?: RequestBody, options?: RequestOptions): ResponsePromise {
+		return this.#respondWithBody('DELETE', path, body, options);
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	head<T extends ResponseBody = ResponseBody>(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	head<T extends ResponseBody = ResponseBody>(path: RequestUnwrapOptions<false>): Promise<Result<T | undefined>>;
-	head<T extends ResponseBody = ResponseBody>(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	head<T extends ResponseBody = ResponseBody>(path?: RequestUnwrapOptions<true>): Promise<T | undefined>;
-	head<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
-	head<T extends ResponseBody = ResponseBody, Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<T | undefined, Options>>;
 	/**
-	 * Returns the response headers of a request to the given path.
+	 * Sends a HEAD request.
 	 *
-	 * @async
 	 * @param path The path to the resource you want to access.
 	 * @param options The options for the request.
-	 * @returns A promise that resolves to the response object.
+	 * @returns A promise that resolves to the (normally empty) body decoded from the response Content-Type.
 	 */
-	async head<T extends ResponseBody = ResponseBody>(path?: string | RequestOptions, options?: RequestOptions): Promise<T | undefined | Result<T | undefined>> {
-		return this.#execute<T>(path, options, { method: 'HEAD' });
+	head(path?: string, options?: RequestOptions): Promise<unknown> {
+		return this.#execute(path, options, { method: 'HEAD' });
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	options(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<string[] | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	options(path: RequestUnwrapOptions<false>): Promise<Result<string[] | undefined>>;
-	options(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<string[] | undefined>;
-	options(path?: RequestUnwrapOptions<true>): Promise<string[] | undefined>;
-	options<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<string[] | undefined, Options>>;
-	options<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<string[] | undefined, Options>>;
 	/**
 	 * It returns a promise that resolves to the allowed request methods for the given resource path.
 	 *
 	 * @async
 	 * @param path The path to the resource.
 	 * @param options The options for the request.
-	 * @returns A promise that resolves to an array of allowed request methods for this resource.
+	 * @returns A promise that resolves to the methods listed in the `Allow` header, or `undefined` when it is absent.
 	 */
-	async options(path?: string | RequestOptions, options: RequestOptions = {}): Promise<string[] | undefined | Result<string[] | undefined>> {
-		if (isObject(path)) { [ path, options ] = [ undefined, path ] }
+	async options(path?: string, options: RequestOptions = {}): Promise<string[] | undefined> {
+		Transportr.#assertPath(path);
 
-		const requestExecution = this.#processRequestOptions(options, { method: 'OPTIONS' });
-		const { configuration, operation } = requestExecution;
-		const { global } = configuration;
-		const unwrap = configuration.unwrap !== false;
-		const requestHooks = configuration.hooks;
 		const startTime = performance.now();
-		const resolvedPath = isString(path) ? path : undefined;
+		let configuration = options;
+		let operation: RequestOperation | undefined;
 
 		try {
-			// Run beforeRequest hooks: global → instance → per-request
-			let url = Transportr.#createUrl(this, resolvedPath, configuration.searchParams);
-			url = await this.#runBeforeRequestHooks(configuration, url, requestHooks?.beforeRequest);
-			configuration.signal = operation.signalController.signal;
-
-			Transportr.#applyXsrf(configuration, url, this.#origin);
-
-			let response: Response = await this.#request(resolvedPath, requestExecution, url);
-
-			// Run afterResponse hooks: global → instance → per-request
-			response = await this.#runAfterResponseHooks(response, configuration, requestHooks?.afterResponse);
-			operation.trackResponse(response);
+			const executed = await this.#executeRequest(path, options, { method: 'OPTIONS' }, startTime);
+			({ configuration, operation } = executed.execution);
+			const { response } = executed;
 
 			const allowHeader = response.headers.get('allow');
 			let allowedMethods: string[] | undefined;
@@ -728,297 +615,129 @@ export class Transportr {
 				const parts = allowHeader.split(',');
 				allowedMethods = new Array(parts.length);
 				for (let i = 0, length = parts.length; i < length; i++) {
-					allowedMethods[i] = parts[i]!.trim();
+					allowedMethods[i] = parts[i].trim();
 				}
 			}
 
-			this.#publish({ name: RequestEvent.SUCCESS, data: allowedMethods, global });
+			this.#publish({ name: RequestEvent.SUCCESS, data: allowedMethods, global: configuration.global });
 
-			return unwrap ? allowedMethods : [ true, allowedMethods ];
+			return allowedMethods;
 		} catch (cause) {
-			const error = cause instanceof HttpError ? cause : await this.#handleError(resolvedPath, undefined, { cause: cause as Error, timing: Transportr.#snapshotTiming(startTime) }, configuration);
-			if (!unwrap) { return [ false, error ] }
-			throw error;
+			if (!operation && !(cause instanceof HttpError)) { throw Transportr.#toError(cause) }
+			throw cause instanceof HttpError ? cause : await this.#handleError(path, undefined, { cause: Transportr.#toError(cause), timing: Transportr.#snapshotTiming(startTime) }, configuration);
 		} finally {
-			operation.finish();
+			operation?.finish();
 		}
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	request<T = unknown>(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<DisposableResponse<T>>>;
-	/** Returns a Result tuple instead of throwing. */
-	request<T = unknown>(path: RequestUnwrapOptions<false>): Promise<Result<DisposableResponse<T>>>;
-	request<T = unknown>(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<DisposableResponse<T>>;
-	request<T = unknown>(path?: RequestUnwrapOptions<true>): Promise<DisposableResponse<T>>;
-	request<T = unknown, Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<DisposableResponse<T>, Options>>;
-	request<T = unknown, Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<DisposableResponse<T>, Options>>;
-	/** Returns a safe union when the options object has an unresolved unwrap value. */
-	request<T = unknown>(path: string | undefined, options: RequestOptions): Promise<DisposableResponse<T> | Result<DisposableResponse<T>>>;
-	/** Returns a safe union when the options object has an unresolved unwrap value. */
-	request<T = unknown>(path: RequestOptions): Promise<DisposableResponse<T> | Result<DisposableResponse<T>>>;
 	/**
-	 * It takes a path and options, and makes a request to the server
+	 * Sends a request and resolves to the raw response. The caller owns the response body and should read it or call
+	 * `dispose()` to release the request resources.
 	 * @async
+	 * @template T The caller-asserted JSON shape returned by `response.json()`.
 	 * @param path The path to the endpoint you want to hit.
 	 * @param options The options for the request.
-	 * @returns The return value of the function is the return value of the function that is passed to the `then` method of the promise returned by the `fetch` method.
+	 * @returns A promise that resolves to the disposable raw response.
 	 * @throws {HttpError} If an error occurs during the request.
 	 */
-	async request<T = unknown>(path?: string | RequestOptions, options: RequestOptions = {}): Promise<DisposableResponse<T> | Result<DisposableResponse<T>>> {
-		if (isObject(path)) { [ path, options ] = [ undefined, path ] }
+	async request<T = unknown>(path?: string, options: RequestOptions = {}): Promise<DisposableResponse<T>> {
+		Transportr.#assertPath(path);
 
-		const requestExecution = this.#processRequestOptions(options, {});
-		const { configuration, operation } = requestExecution;
-		const { global } = configuration;
-		const unwrap = configuration.unwrap !== false;
-		const requestHooks = configuration.hooks;
 		const startTime = performance.now();
-		const resolvedPath = isString(path) ? path : undefined;
+		let configuration = options;
+		let operation: RequestOperation | undefined;
 
 		try {
-			let url = Transportr.#createUrl(this, resolvedPath, configuration.searchParams);
-			url = await this.#runBeforeRequestHooks(configuration, url, requestHooks?.beforeRequest);
-			configuration.signal = operation.signalController.signal;
+			const executed = await this.#executeRequest(path, options, {}, startTime);
+			({ configuration, operation } = executed.execution);
+			const ownedResponse = operation.wrapResponse(executed.response) as DisposableResponse<T>;
 
-			Transportr.#applyXsrf(configuration, url, this.#origin);
+			this.#publish({ name: RequestEvent.SUCCESS, data: ownedResponse, global: configuration.global });
 
-			let response = await this.#request<T>(resolvedPath, requestExecution, url);
-			operation.trackResponse(response);
-			response = await this.#runAfterResponseHooks(response, configuration, requestHooks?.afterResponse);
-			operation.trackResponse(response);
-			const ownedResponse = operation.wrapResponse(response) as DisposableResponse<T>;
-
-			this.#publish({ name: RequestEvent.SUCCESS, data: ownedResponse, global });
-
-			return unwrap ? ownedResponse : [ true, ownedResponse ];
+			return ownedResponse;
 		} catch (cause) {
-			const error = cause instanceof HttpError ? cause : await this.#handleError(resolvedPath, undefined, { cause: cause as Error, timing: Transportr.#snapshotTiming(startTime) }, configuration);
-			if (!unwrap) { return [ false, error ] as Result<DisposableResponse<T>> }
-			throw error;
+			if (!operation && !(cause instanceof HttpError)) { throw Transportr.#toError(cause) }
+			throw cause instanceof HttpError ? cause : await this.#handleError(path, undefined, { cause: Transportr.#toError(cause), timing: Transportr.#snapshotTiming(startTime) }, configuration);
 		} finally {
-			operation.finish();
+			operation?.finish();
 		}
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	getJson(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<Json | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	getJson(path: RequestUnwrapOptions<false>): Promise<Result<Json | undefined>>;
-	getJson(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<Json | undefined>;
-	getJson(path?: RequestUnwrapOptions<true>): Promise<Json | undefined>;
-	getJson<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<Json | undefined, Options>>;
-	getJson<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<Json | undefined, Options>>;
 	/**
-	 * It gets the JSON representation of the resource at the given path.
+	 * Gets the resource at the given path and parses its body as JSON, regardless of the response Content-Type.
+	 * Equivalent to `get(path, options).json<T>()`.
 	 *
-	 * @async
-	 * @template T The expected JSON response type (defaults to JsonObject)
+	 * @template T The caller-asserted JSON shape (defaults to Json); it is not validated at runtime.
 	 * @param path The path to the resource.
 	 * @param options The options object to pass to the request.
-	 * @returns A promise that resolves to the response body as a typed JSON value.
+	 * @returns A promise that resolves to the parsed JSON, or `undefined` for empty and no-content responses.
 	 */
-	async getJson(path?: string | RequestOptions, options?: RequestOptions): Promise<Json | undefined | Result<Json | undefined>> {
-		return this.#get(path, options, { headers: { accept: `${DefaultContentType.JSON}` } }, handleJson);
+	getJson<T = Json>(path?: string, options?: RequestOptions): Promise<T | undefined> {
+		return this.get(path, options).json<T>();
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	getXml(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<Document | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	getXml(path: RequestUnwrapOptions<false>): Promise<Result<Document | undefined>>;
-	getXml(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<Document | undefined>;
-	getXml(path?: RequestUnwrapOptions<true>): Promise<Document | undefined>;
-	getXml<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<Document | undefined, Options>>;
-	getXml<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<Document | undefined, Options>>;
 	/**
-	 * It gets the XML representation of the resource at the given path.
+	 * Gets the resource at the given path as text. Equivalent to `get(path, options).text()`.
 	 *
-	 * @async
-	 * @param path The path to the resource you want to get.
-	 * @param options The options for the request.
-	 * @returns The result of the function call to #get.
-	 */
-	async getXml(path?: string | RequestOptions, options?: RequestOptions): Promise<Document | undefined | Result<Document | undefined>> {
-		const requestOptions = isObject(path) && !isString(path) ? path : options;
-
-		return this.#get(path, options, { headers: { accept: `${DefaultContentType.XML}` } }, getXmlHandlerForPreset(resolveSanitizationOptions(requestOptions, this.#options)));
-	}
-
-	/** Returns a Result tuple instead of throwing. */
-	getHtml(path: string | undefined, options: RequestUnwrapOptions<false>, selector?: string): Promise<Result<Document | Element | null | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	getHtml(path: RequestUnwrapOptions<false>): Promise<Result<Document | Element | null | undefined>>;
-	getHtml(path: string | undefined, options?: RequestUnwrapOptions<true>, selector?: string): Promise<Document | Element | null | undefined>;
-	getHtml(path?: RequestUnwrapOptions<true>): Promise<Document | Element | null | undefined>;
-	getHtml<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }, selector?: string): Promise<RequestReturn<Document | Element | null | undefined, Options>>;
-	getHtml<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<Document | Element | null | undefined, Options>>;
-	/**
-	 * Get the HTML content of the specified path.
-	 * When a selector is provided, returns only the first matching element from the parsed document.
-	 *
-	 * @async
 	 * @param path The path to the resource.
 	 * @param options The options for the request.
-	 * @param selector An optional CSS selector to extract a specific element from the parsed HTML.
-	 * @returns A promise that resolves to a Document, an Element (if selector matched), or void.
+	 * @returns A promise that resolves to the body text.
 	 */
-	async getHtml(path?: string | RequestOptions, options?: RequestOptions, selector?: string): Promise<Document | Element | null | undefined | Result<Document | Element | null | undefined>> {
-		const requestOptions = isObject(path) && !isString(path) ? path : options;
-		const doc = await this.#get(path, options, { headers: { accept: `${DefaultContentType.HTML}` } }, getHtmlHandlerForPreset(resolveSanitizationOptions(requestOptions, this.#options)));
-
-		if (Array.isArray(doc)) { return doc }
-
-		return selector && doc ? doc.querySelector(selector) : doc;
+	getText(path?: string, options?: RequestOptions): Promise<string> {
+		return this.get(path, options).text();
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	getHtmlFragment(path: string | undefined, options: RequestUnwrapOptions<false>, selector?: string): Promise<Result<DocumentFragment | Element | null | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	getHtmlFragment(path: RequestUnwrapOptions<false>): Promise<Result<DocumentFragment | Element | null | undefined>>;
-	getHtmlFragment(path: string | undefined, options?: RequestUnwrapOptions<true>, selector?: string): Promise<DocumentFragment | Element | null | undefined>;
-	getHtmlFragment(path?: RequestUnwrapOptions<true>): Promise<DocumentFragment | Element | null | undefined>;
-	getHtmlFragment<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }, selector?: string): Promise<RequestReturn<DocumentFragment | Element | null | undefined, Options>>;
-	getHtmlFragment<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<DocumentFragment | Element | null | undefined, Options>>;
 	/**
-	 * It returns a promise that resolves to the HTML fragment at the given path.
-	 * When a selector is provided, returns only the first matching element from the parsed fragment.
-	 *
-	 * @async
+	 * Sends a GET request decoded by a handler chosen from this instance's defaults. This is the execution seam that
+	 * subclasses such as `DomTransportr` use to add typed conveniences; the handler's `accept` metadata is sent as the
+	 * `Accept` header, exactly as with `get(path, options).as(handler)`.
+	 * @template T The handler result type.
 	 * @param path The path to the resource.
 	 * @param options The options for the request.
-	 * @param selector An optional CSS selector to extract a specific element from the parsed fragment.
-	 * @returns A promise that resolves to a DocumentFragment, an Element (if selector matched), or void.
+	 * @param selectHandler Chooses the response handler from the instance default request options.
+	 * @returns A promise that resolves to the handler result.
 	 */
-	async getHtmlFragment(path?: string | RequestOptions, options?: RequestOptions, selector?: string): Promise<DocumentFragment | Element | null | undefined | Result<DocumentFragment | Element | null | undefined>> {
-		const requestOptions = isObject(path) && !isString(path) ? path : options;
-		const fragment = await this.#get(path, options, { headers: { accept: `${DefaultContentType.HTML}` } }, getHtmlFragmentHandlerForPreset(resolveSanitizationOptions(requestOptions, this.#options)));
+	protected getWith<T>(path: string | undefined, options: RequestOptions | undefined, selectHandler: (defaults: Readonly<RequestOptions>) => ResponseHandler<T>): Promise<T> {
+		const handler = selectHandler(this.#options);
 
-		if (Array.isArray(fragment)) { return fragment }
-
-		return selector && fragment ? fragment.querySelector(selector) : fragment;
+		return this.get(path, options).as(handler);
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	getScript(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<void>>;
-	/** Returns a Result tuple instead of throwing. */
-	getScript(path: RequestUnwrapOptions<false>): Promise<Result<void>>;
-	getScript(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<void>;
-	getScript(path?: RequestUnwrapOptions<true>): Promise<void>;
-	getScript<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<void, Options>>;
-	getScript<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<void, Options>>;
 	/**
-	 * It gets a script from the server, and appends the script to the Document HTMLHeadElement
-	 * @param path The path to the script.
-	 * @param options The options for the request.
-	 * @returns A promise that resolves to void.
-	 */
-	async getScript(path?: string | RequestOptions, options?: RequestOptions): Promise<void | Result<void>> {
-		return this.#get(path, options, { headers: { accept: `${DefaultContentType.JAVA_SCRIPT}` } }, handleScript);
-	}
-
-	/** Returns a Result tuple instead of throwing. */
-	getStylesheet(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<DisposableStylesheet | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	getStylesheet(path: RequestUnwrapOptions<false>): Promise<Result<DisposableStylesheet | undefined>>;
-	getStylesheet(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<DisposableStylesheet | undefined>;
-	getStylesheet(path?: RequestUnwrapOptions<true>): Promise<DisposableStylesheet | undefined>;
-	getStylesheet<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<DisposableStylesheet | undefined, Options>>;
-	getStylesheet<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<DisposableStylesheet | undefined, Options>>;
-	/**
-	 * Gets a stylesheet from the server and applies it via a Blob URL.
-	 * The stylesheet stays applied until its `dispose()` method removes it and revokes the URL.
-	 * @param path The path to the stylesheet.
-	 * @param options The options for the request.
-	 * @returns A promise that resolves to the applied stylesheet.
-	 */
-	async getStylesheet(path?: string | RequestOptions, options?: RequestOptions): Promise<DisposableStylesheet | undefined | Result<DisposableStylesheet | undefined>> {
-		return this.#get<DisposableStylesheet>(path, options, { headers: { accept: `${DefaultContentType.CSS}` } }, handleCss);
-	}
-
-	/** Returns a Result tuple instead of throwing. */
-	getBlob(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<Blob | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	getBlob(path: RequestUnwrapOptions<false>): Promise<Result<Blob | undefined>>;
-	getBlob(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<Blob | undefined>;
-	getBlob(path?: RequestUnwrapOptions<true>): Promise<Blob | undefined>;
-	getBlob<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<Blob | undefined, Options>>;
-	getBlob<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<Blob | undefined, Options>>;
-	/**
-	 * It returns a blob from the specified path.
+	 * It returns a blob from the specified path. Equivalent to `get(path, options).blob()`.
 	 * @param path The path to the resource.
 	 * @param options The options for the request.
-	 * @returns A promise that resolves to a Blob or void.
+	 * @returns A promise that resolves to a Blob.
 	 */
-	async getBlob(path?: string | RequestOptions, options?: RequestOptions): Promise<Blob | undefined | Result<Blob | undefined>> {
-		return this.#get(path, options, { headers: { accept: 'application/octet-stream' } }, handleBlob);
+	getBlob(path?: string, options?: RequestOptions): Promise<Blob> {
+		return this.get(path, options).blob();
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	getImage(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<HTMLImageElement | undefined>>;
-	getImage(path: RequestUnwrapOptions<false>): Promise<Result<HTMLImageElement | undefined>>;
-	getImage(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<HTMLImageElement | undefined>;
-	getImage(path?: RequestUnwrapOptions<true>): Promise<HTMLImageElement | undefined>;
-	getImage<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<HTMLImageElement | undefined, Options>>;
-	getImage<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<HTMLImageElement | undefined, Options>>;
 	/**
-	 * It returns a promise that resolves to an `HTMLImageElement`.
-	 * The object URL created to load the image is automatically revoked to prevent memory leaks.
-	 * Works in both browser and Node.js (via JSDOM) environments.
-	 * @param path The path to the image.
-	 * @param options The options for the request.
-	 * @returns A promise that resolves to an `HTMLImageElement` or `void`.
-	 */
-	async getImage(path?: string | RequestOptions, options?: RequestOptions): Promise<HTMLImageElement | undefined | Result<HTMLImageElement | undefined>> {
-		return this.#get(path, options, { headers: { accept: 'image/*' } }, handleImage);
-	}
-
-	/** Returns a Result tuple instead of throwing. */
-	getBuffer(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<ArrayBuffer | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	getBuffer(path: RequestUnwrapOptions<false>): Promise<Result<ArrayBuffer | undefined>>;
-	getBuffer(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<ArrayBuffer | undefined>;
-	getBuffer(path?: RequestUnwrapOptions<true>): Promise<ArrayBuffer | undefined>;
-	getBuffer<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<ArrayBuffer | undefined, Options>>;
-	getBuffer<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<ArrayBuffer | undefined, Options>>;
-	/**
-	 * It gets a buffer from the specified path
+	 * It gets a buffer from the specified path. Equivalent to `get(path, options).arrayBuffer()`.
 	 * @param path The path to the resource.
 	 * @param options The options for the request.
-	 * @returns A promise that resolves to an ArrayBuffer or void.
+	 * @returns A promise that resolves to an ArrayBuffer.
 	 */
-	async getBuffer(path?: string | RequestOptions, options?: RequestOptions): Promise<ArrayBuffer | undefined | Result<ArrayBuffer | undefined>> {
-		return this.#get(path, options, { headers: { accept: 'application/octet-stream' } }, handleBuffer);
+	getBuffer(path?: string, options?: RequestOptions): Promise<ArrayBuffer> {
+		return this.get(path, options).arrayBuffer();
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	getStream(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<ReadableStream<Uint8Array> | null | undefined>>;
-	/** Returns a Result tuple instead of throwing. */
-	getStream(path: RequestUnwrapOptions<false>): Promise<Result<ReadableStream<Uint8Array> | null | undefined>>;
-	getStream(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<ReadableStream<Uint8Array> | null | undefined>;
-	getStream(path?: RequestUnwrapOptions<true>): Promise<ReadableStream<Uint8Array> | null | undefined>;
-	getStream<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<ReadableStream<Uint8Array> | null | undefined, Options>>;
-	getStream<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<ReadableStream<Uint8Array> | null | undefined, Options>>;
 	/**
-	 * It returns a readable stream of the response body from the specified path.
+	 * It returns a readable stream of the response body from the specified path. Equivalent to `get(path, options).stream()`.
 	 * @param path The path to the resource.
 	 * @param options The options for the request.
-	 * @returns A promise that resolves to a ReadableStream, null, or void.
+	 * @returns A promise that resolves to a ReadableStream, or `null` when the response has no body.
 	 */
-	async getStream(path?: string | RequestOptions, options?: RequestOptions): Promise<ReadableStream<Uint8Array> | null | undefined | Result<ReadableStream<Uint8Array> | null | undefined>> {
-		return this.#get(path, options, { headers: { accept: 'application/octet-stream' } }, handleReadableStream);
+	getStream(path?: string, options?: RequestOptions): Promise<ReadableStream<Uint8Array> | null> {
+		return this.get(path, options).stream();
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	getEventStream(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<DisposableAsyncIterable<ServerSentEvent>>>;
-	/** Returns a Result tuple instead of throwing. */
-	getEventStream(path: RequestUnwrapOptions<false>): Promise<Result<DisposableAsyncIterable<ServerSentEvent>>>;
-	getEventStream(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<DisposableAsyncIterable<ServerSentEvent>>;
-	getEventStream(path?: RequestUnwrapOptions<true>): Promise<DisposableAsyncIterable<ServerSentEvent>>;
-	getEventStream<Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<DisposableAsyncIterable<ServerSentEvent>, Options>>;
-	getEventStream<Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<DisposableAsyncIterable<ServerSentEvent>, Options>>;
 	/**
 	 * Opens a Server-Sent Events stream and returns an AsyncIterable of typed events.
 	 * Follows the EventStream specification for parsing event, data, id, and retry fields.
 	 * Iteration ends when the server closes the stream or the request is aborted.
+	 * The request uses POST when `options.body` is set, otherwise GET.
 	 *
 	 * @async
 	 * @param path The path to the SSE endpoint.
@@ -1026,24 +745,15 @@ export class Transportr {
 	 * @returns An AsyncIterable of parsed ServerSentEvent objects.
 	 * @example
 	 * ```typescript
-	 * for await (const event of api.getEventStream('/chat/completions', { body: { prompt } })) {
+	 * for await (const event of await api.getEventStream('/chat/completions', { body: { prompt } })) {
 	 *   console.log(event.event, event.data);
 	 * }
 	 * ```
 	 */
-	async getEventStream(path?: string | RequestOptions, options?: RequestOptions): Promise<DisposableAsyncIterable<ServerSentEvent> | Result<DisposableAsyncIterable<ServerSentEvent>>> {
-		const requestOptions = isObject(path) ? path : options;
-		return this.#getParsedStream(path, options, { method: requestOptions?.body ? 'POST' : 'GET', headers: { accept: `${DefaultContentType.EVENT_STREAM}` } }, handleEventStream);
+	async getEventStream(path?: string, options?: RequestOptions): Promise<DisposableAsyncIterable<ServerSentEvent>> {
+		return this.#getParsedStream(path, options, { method: options?.body ? 'POST' : 'GET', headers: { accept: `${DefaultContentType.EVENT_STREAM}` } }, ({ sse }, maxRecordBytes) => sse({ maxRecordBytes }));
 	}
 
-	/** Returns a Result tuple instead of throwing. */
-	getJsonStream<T = Json>(path: string | undefined, options: RequestUnwrapOptions<false>): Promise<Result<DisposableAsyncIterable<T>>>;
-	/** Returns a Result tuple instead of throwing. */
-	getJsonStream<T = Json>(path: RequestUnwrapOptions<false>): Promise<Result<DisposableAsyncIterable<T>>>;
-	getJsonStream<T = Json>(path: string | undefined, options?: RequestUnwrapOptions<true>): Promise<DisposableAsyncIterable<T>>;
-	getJsonStream<T = Json>(path?: RequestUnwrapOptions<true>): Promise<DisposableAsyncIterable<T>>;
-	getJsonStream<T = Json, Options extends RequestOptions = RequestOptions>(path: string | undefined, options: Options & { unwrap: boolean }): Promise<RequestReturn<DisposableAsyncIterable<T>, Options>>;
-	getJsonStream<T = Json, Options extends RequestOptions = RequestOptions>(path: Options & { unwrap: boolean }): Promise<RequestReturn<DisposableAsyncIterable<T>, Options>>;
 	/**
 	 * Opens an NDJSON (Newline Delimited JSON) stream and returns an AsyncIterable of typed JSON values.
 	 * Each line is independently parsed as JSON, making it suitable for streaming large datasets
@@ -1056,50 +766,55 @@ export class Transportr {
 	 * @returns An AsyncIterable of parsed JSON values.
 	 * @example
 	 * ```typescript
-	 * for await (const user of api.getJsonStream<User>('/users/export')) {
+	 * for await (const user of await api.getJsonStream<User>('/users/export')) {
 	 *   processUser(user);
 	 * }
 	 * ```
 	 */
-	async getJsonStream<T = Json>(path?: string | RequestOptions, options?: RequestOptions): Promise<DisposableAsyncIterable<T> | Result<DisposableAsyncIterable<T>>> {
-		return this.#getParsedStream(path, options, { method: 'GET', headers: { accept: `${DefaultContentType.NDJSON}` } }, handleNdjsonStream<T>);
+	async getJsonStream<T = Json>(path?: string, options?: RequestOptions): Promise<DisposableAsyncIterable<T>> {
+		return this.#getParsedStream(path, options, { method: 'GET', headers: { accept: `${DefaultContentType.NDJSON}` } }, ({ ndjson }, maxRecordBytes) => ndjson<T>({ maxRecordBytes }));
 	}
 
 	/**
 	 * Opens a stream request, applies lifecycle hooks, and parses its successful response.
+	 * Unlike decoded requests, the operation stays open until iteration completes, fails, returns early, or is disposed.
+	 * The stream parsers load alongside the request; if loading fails or the request aborts first, the body is
+	 * cancelled and the request rejects without reporting success.
 	 * @param path The path to the streaming endpoint.
 	 * @param options The request options.
 	 * @param streamOptions Method-specific request defaults.
-	 * @param responseHandler Parses the final response into an async iterable.
-	 * @returns The parsed stream or a Result tuple when unwrapping is disabled.
+	 * @param selectParser Picks the parser from the stream module.
+	 * @returns The parsed stream.
 	 */
-	async #getParsedStream<T>(path: string | RequestOptions | undefined, options: RequestOptions | undefined, streamOptions: RequestOptions, responseHandler: StreamResponseHandler<T>): Promise<DisposableAsyncIterable<T> | Result<DisposableAsyncIterable<T>>> {
-		if (isObject(path)) { [ path, options ] = [ undefined, path ] }
+	async #getParsedStream<T>(path: string | undefined, options: RequestOptions | undefined, streamOptions: RequestOptions, selectParser: StreamParserSelector<T>): Promise<DisposableAsyncIterable<T>> {
+		Transportr.#assertPath(path);
+
+		const streamParsers = Transportr.#loadStreamParsers();
+		// Observed now so a failed load is not reported as unhandled when the request itself fails first.
+		void streamParsers.catch(() => {});
 
 		let requestExecution: RequestExecutionConfiguration | undefined;
 		let requestConfiguration = options ?? {};
 		let operation: RequestOperation | undefined;
 		let global: boolean;
-		let unwrap = requestConfiguration.unwrap !== false;
 		const startTime = performance.now();
-		const resolvedPath = isString(path) ? path : undefined;
 
 		try {
-			requestExecution = this.#processRequestOptions(requestConfiguration, streamOptions);
+			const executed = await this.#executeRequest(path, requestConfiguration, streamOptions, startTime, true);
+			requestExecution = executed.execution;
 			({ configuration: requestConfiguration, operation } = requestExecution);
 			global = requestExecution.configuration.global;
-			unwrap = requestConfiguration.unwrap !== false;
-			const { beforeRequest, afterResponse } = requestConfiguration.hooks ?? {};
-			let url = Transportr.#createUrl(this, resolvedPath, requestConfiguration.searchParams);
-			url = await this.#runBeforeRequestHooks(requestConfiguration, url, beforeRequest);
-			requestConfiguration.signal = operation.signalController.signal;
+			let { response } = executed;
+			const { signal } = requestExecution.configuration;
 
-			Transportr.#applyXsrf(requestConfiguration, url, this.#origin);
-
-			let response: Response = await this.#request(resolvedPath, requestExecution, url);
-			operation.trackResponse(response);
-			response = await this.#runAfterResponseHooks(response, requestConfiguration, afterResponse);
-			operation.trackResponse(response);
+			let parse: ResponseHandler<AsyncIterable<T>>;
+			try {
+				parse = selectParser(await unlessAborted(streamParsers, signal), requestConfiguration.maxStreamRecordBytes!);
+				signal.throwIfAborted();
+			} catch (cause) {
+				await Transportr.#cancelResponseBody(response);
+				throw cause;
+			}
 
 			this.#publish({ name: RequestEvent.SUCCESS, data: response, global });
 
@@ -1126,49 +841,72 @@ export class Transportr {
 				response = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 			}
 
-			const stream = responseHandler(response, { maxRecordBytes: requestConfiguration.maxStreamRecordBytes! });
+			const stream = await parse(response);
 
-			const wrappedStream: DisposableAsyncIterable<T> = {
+			return {
 				dispose: () => { operation!.abort() },
 				/** @yields {T} Parsed items from the stream. */
 				async *[Symbol.asyncIterator]() {
 					try {
-						for await (const item of stream) {
-							yield item;
-						}
+						for await (const item of stream) { yield item }
 					} finally {
 						operation!.finish();
 					}
 				}
 			};
-
-			return unwrap ? wrappedStream : [ true, wrappedStream ];
 		} catch (cause) {
 			operation?.finish();
-			const error = requestExecution === undefined
-				? Transportr.#toError(cause)
-				: cause instanceof HttpError
-					? cause
-					: await this.#handleError(resolvedPath, undefined, { cause: Transportr.#toError(cause), timing: Transportr.#snapshotTiming(startTime) }, requestConfiguration);
-			if (!unwrap) { return [ false, error ] }
-			throw error;
+			throw requestExecution === undefined ? Transportr.#toError(cause) : cause instanceof HttpError ? cause : await this.#handleError(path, undefined, { cause: Transportr.#toError(cause), timing: Transportr.#snapshotTiming(startTime) }, requestConfiguration);
 		}
 	}
 
 	/**
-	 * Handles a GET request.
-	 * @async
+	 * Creates the chainable pending response for a decoded request. The request runs on the next microtask, so a decoder
+	 * selected synchronously sets the `Accept` header before configuration, hooks and fetch.
 	 * @param path The path to the resource.
-	 * @param userOptions The user options for the request.
-	 * @param options The options for the request.
-	 * @param responseHandler The response handler for the request.
-	 * @returns A promise that resolves to the response body or void.
+	 * @param userOptions The caller's options for the request.
+	 * @param options Method-specific options, which take precedence over the caller's options.
+	 * @returns The chainable pending response.
 	 */
-	async #get<T extends ResponseBody>(path?: string | RequestOptions, userOptions?: RequestOptions, options: RequestOptions = {}, responseHandler?: ResponseHandler<T>): Promise<T | undefined | Result<T | undefined>> {
-		options.method = 'GET';
-		options.body = undefined;
+	#respond(path: string | undefined, userOptions: RequestOptions | undefined, options: RequestOptions): ResponsePromise {
+		const globalGeneration = Transportr.#globalAbortGeneration;
+		const ownGeneration = this.#abortGeneration;
 
-		return this.#execute<T>(path, userOptions, options, responseHandler);
+		return new ResponsePromise((responseHandler) => {
+			if (responseHandler?.accept) { options.headers = { accept: responseHandler.accept } }
+
+			// abortAll() ran before this deferred request started, so run it with an aborted signal through the normal abort path.
+			const abortedBeforeStart = globalGeneration !== Transportr.#globalAbortGeneration || ownGeneration !== this.#abortGeneration;
+
+			return this.#execute(path, abortedBeforeStart ? { ...userOptions, signal: AbortSignal.abort(new DOMException('The operation was aborted.', SignalErrors.ABORT)) } : userOptions, options, responseHandler);
+		});
+	}
+
+	/**
+	 * Shared implementation for body-accepting HTTP methods (POST, PUT, PATCH, DELETE).
+	 * @param method The HTTP method to use.
+	 * @param path The request path.
+	 * @param body The request body.
+	 * @param options Additional request options.
+	 * @returns The chainable pending response.
+	 */
+	#respondWithBody(method: RequestBodyMethod, path: string | undefined, body: RequestBody | undefined, options: RequestOptions | undefined): ResponsePromise {
+		// Important: do NOT mutate `options` here — callers may reuse the same options reference across requests.
+		// Build a fresh options object that overlays method/body via Object.assign on a new target (one allocation).
+		const userOptions = options !== undefined ? Object.assign({}, options, { body, method }) : { body, method } satisfies RequestOptions;
+
+		return this.#respond(path, userOptions, {});
+	}
+
+	/**
+	 * Rejects request paths that are neither a string nor `undefined`, such as an options object or body passed in place of the path.
+	 * @param path The request path.
+	 * @throws {TypeError} If the path is not a string or `undefined`.
+	 */
+	static #assertPath(path: unknown): void {
+		if (path !== undefined && typeof path !== 'string') {
+			throw new TypeError(`The request path must be a string or undefined, received ${path === null ? 'null' : typeof path}. Pass request options as the second argument (or the third for body methods).`);
+		}
 	}
 
 	/**
@@ -1197,6 +935,10 @@ export class Transportr {
 		if (configuration.dedupe === true && (method === 'GET' || method === 'HEAD')) { dedupeKey = Transportr.#createDedupeKey(method, url, configuration) }
 
 		if (dedupeKey !== undefined) {
+			// An already-cancelled consumer must neither start nor join a shared fetch: leaving at once would abandon a new
+			// entry and abort it for consumers that join before the producer settles.
+			if (configuration.signal.aborted) { throw Transportr.#toAbortError(configuration.signal.reason) }
+
 			const existing = Transportr.#inflightRequests.get(dedupeKey);
 			if (existing) { return Transportr.#awaitDedupeConsumer(existing, configuration.signal, configuration.onDownloadProgress) }
 		}
@@ -1251,16 +993,16 @@ export class Transportr {
 
 			if (consumerSignal.aborted) { throw Transportr.#toAbortError(consumerSignal.reason) }
 
-			const response = await new Promise<Response>((resolve, reject) => {
-				const onAbort = (): void => { reject(Transportr.#toAbortError(consumerSignal.reason)) };
-				consumerSignal.addEventListener('abort', onAbort, { once: true });
-				entry.promise.then(
-					(value) => { consumerSignal.removeEventListener('abort', onAbort); resolve(value) },
-					(error: unknown) => { consumerSignal.removeEventListener('abort', onAbort); reject(error instanceof Error ? error : Transportr.#toAbortError(error)) }
-				);
-			});
+			const { promise: aborted, reject } = Promise.withResolvers<never>();
+			const onAbort = (): void => { reject(Transportr.#toAbortError(consumerSignal.reason)) };
 
-			return Transportr.#wrapDownloadProgress(response.clone(), onDownloadProgress);
+			consumerSignal.addEventListener('abort', onAbort, { once: true });
+
+			try { return Transportr.#wrapDownloadProgress((await Promise.race([ entry.promise, aborted ])).clone(), onDownloadProgress) } catch (error) {
+				throw error instanceof Error ? error : Transportr.#toAbortError(error);
+			} finally {
+				consumerSignal.removeEventListener('abort', onAbort);
+			}
 		} finally {
 			entry.refCount--;
 			if (entry.refCount === 0) {
@@ -1354,16 +1096,19 @@ export class Transportr {
 					try {
 						if (reader) {
 							const maxBytes = requestOptions.maxErrorBodyBytes!;
-							const bytes = new Uint8Array(maxBytes);
-							let bytesRead = 0;
-							while (bytesRead < maxBytes) {
+							// Grows with the body instead of committing the full cap up front for every error.
+							const buffer = new ArrayBuffer(0, { maxByteLength: maxBytes });
+							const bytes = new Uint8Array(buffer);
+							while (buffer.byteLength < maxBytes) {
 								const { done, value } = await reader.read();
 								if (done || !value) { break }
-								const length = Math.min(value.byteLength, maxBytes - bytesRead);
-								bytes.set(value.subarray(0, length), bytesRead);
-								bytesRead += length;
+								const offset = buffer.byteLength;
+								const length = Math.min(value.byteLength, maxBytes - offset);
+								buffer.resize(offset + length);
+								bytes.set(value.subarray(0, length), offset);
 							}
-							entity = Transportr.#decodeUtf8Prefix(bytes.subarray(0, bytesRead));
+							// TextDecoder rejects views over resizable buffers.
+							entity = Transportr.#decodeUtf8Prefix(new Uint8Array(buffer.transferToFixedLength()));
 						}
 					} catch { /* body may be unavailable */ }
 					finally {
@@ -1378,6 +1123,47 @@ export class Transportr {
 
 			return response;
 		}
+	}
+
+	/**
+	 * Loads the Content-Type resolver once.
+	 * @returns A promise for the Content-Type resolver.
+	 */
+	static #loadContentTypeResolver(): Promise<typeof ContentTypeResolver> {
+		return Transportr.#contentTypeResolverLoad ??= import('./content-type-resolver.js').then((resolver) => Transportr.#contentTypeResolver = resolver, (cause: unknown) => {
+			Transportr.#contentTypeResolverLoad = undefined;
+			throw cause;
+		});
+	}
+
+	/**
+	 * Waits for the Content-Type resolver while a response is pending. If loading fails or the request aborts first,
+	 * the response body is cancelled before rejecting.
+	 * @param response The response awaiting a handler.
+	 * @param signal The request signal.
+	 * @returns The loaded Content-Type resolver.
+	 */
+	static async #awaitContentTypeResolver(response: Response, signal: AbortSignal | undefined): Promise<typeof ContentTypeResolver> {
+		try {
+			const resolver = await unlessAborted(Transportr.#loadContentTypeResolver(), signal);
+			signal?.throwIfAborted();
+
+			return resolver;
+		} catch (cause) {
+			await Transportr.#cancelResponseBody(response);
+			throw cause;
+		}
+	}
+
+	/**
+	 * Loads the stream parser module once.
+	 * @returns A promise for the stream parser module.
+	 */
+	static #loadStreamParsers(): Promise<typeof StreamParsers> {
+		return Transportr.#streamParsers ??= import('./stream.js').catch((cause: unknown) => {
+			Transportr.#streamParsers = undefined;
+			throw cause;
+		});
 	}
 
 	/**
@@ -1406,11 +1192,11 @@ export class Transportr {
 		let length = bytes.byteLength;
 		let continuationBytes = 0;
 
-		while (continuationBytes < length && (bytes[length - continuationBytes - 1]! & 0xc0) === 0x80) { continuationBytes++ }
+		while (continuationBytes < length && (bytes[length - continuationBytes - 1] & 0xc0) === 0x80) { continuationBytes++ }
 
 		const leadIndex = length - continuationBytes - 1;
 		if (leadIndex >= 0) {
-			const lead = bytes[leadIndex]!;
+			const lead = bytes[leadIndex];
 			const sequenceLength = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc2 ? 2 : 1;
 
 			if (sequenceLength > continuationBytes + 1) { length = leadIndex }
@@ -1675,25 +1461,6 @@ export class Transportr {
 	}
 
 	/**
-	 * Shared implementation for body-accepting HTTP methods (POST, PUT, PATCH, DELETE).
-	 * @param method The HTTP method to use.
-	 * @param path The request path, or the request body when called without a path.
-	 * @param body The request body, or options when called without a path.
-	 * @param options Additional request options.
-	 * @param responseHandler Optional response handler override.
-	 * @returns A promise that resolves to the response body.
-	 */
-	#executeBodyMethod<T extends ResponseBody>(method: RequestBodyMethod, path: string | RequestBody | undefined, body?: RequestBody | RequestOptions, options?: RequestOptions, responseHandler?: ResponseHandler<NoInfer<T>>): Promise<T | undefined | Result<T | undefined>> {
-		const [ resolvedPath, resolvedBody, resolvedOptions ] = isString(path) ? [ path, body as RequestBody, options ] : [ undefined, path, body as RequestOptions ];
-
-		// Important: do NOT mutate `resolvedOptions` here — callers may reuse the same options reference across requests.
-		// Build a fresh options object that overlays method/body via Object.assign on a new target (one allocation).
-		const merged = resolvedOptions !== undefined ? Object.assign({}, resolvedOptions, { body: resolvedBody, method }) : { body: resolvedBody, method } satisfies RequestOptions;
-
-		return this.#execute<T>(resolvedPath, merged, {}, responseHandler);
-	}
-
-	/**
 	 * Build a stable dedupe key for safe GET/HEAD requests without conflating different effective identities.
 	 * Returns `undefined` when the request's identity cannot be safely established from `requestOptions` alone,
 	 * in which case the caller must treat the request as ineligible for sharing (never look up or populate the
@@ -1743,22 +1510,31 @@ export class Transportr {
 
 		if (globalHooks.length === 0 && instanceHooks.length === 0 && perRequestLength === 0) { return url }
 
-		for (let i = 0, length = globalHooks.length; i < length; i++) {
-			const result = await globalHooks[i]!(requestOptions, url);
+		await this.#runHookLayers(globalHooks, instanceHooks, perRequest, perRequestLength, async hook => {
+			const result = await hook(requestOptions, url);
 			if (result) { Object.assign(requestOptions, result); if (result.searchParams !== undefined) { Transportr.#mergeSearchParams(url.searchParams, result.searchParams) } }
-		}
-
-		for (let i = 0, length = instanceHooks.length; i < length; i++) {
-			const result = await instanceHooks[i]!(requestOptions, url);
-			if (result) { Object.assign(requestOptions, result); if (result.searchParams !== undefined) { Transportr.#mergeSearchParams(url.searchParams, result.searchParams) } }
-		}
-
-		for (let i = 0; i < perRequestLength; i++) {
-			const result = await perRequest![i]!(requestOptions, url);
-			if (result) { Object.assign(requestOptions, result); if (result.searchParams !== undefined) { Transportr.#mergeSearchParams(url.searchParams, result.searchParams) } }
-		}
+		});
 
 		return url;
+	}
+
+	/**
+	 * Traverses global, instance, and per-request hook arrays in order.
+	 * @param globalHooks Global hooks.
+	 * @param instanceHooks Instance hooks.
+	 * @param perRequestHooks Per-request hooks.
+	 * @param perRequestLength The per-request length captured before traversal.
+	 * @param runHook Executes one hook with its phase-specific inputs and outputs.
+	 */
+	async #runHookLayers<T>(globalHooks: readonly T[], instanceHooks: readonly T[], perRequestHooks: readonly T[] | undefined, perRequestLength: number, runHook: (hook: T) => Promise<void>): Promise<void> {
+		// Run global hooks first.
+		for (let i = 0, length = globalHooks.length; i < length; i++) { await runHook(globalHooks[i]) }
+
+		// Run instance hooks next.
+		for (let i = 0, length = instanceHooks.length; i < length; i++) { await runHook(instanceHooks[i]) }
+
+		// Run per-request hooks last.
+		for (let i = 0; i < perRequestLength; i++) { await runHook(perRequestHooks![i]) }
 	}
 
 	/**
@@ -1776,20 +1552,10 @@ export class Transportr {
 
 		if (globalHooks.length === 0 && instanceHooks.length === 0 && perRequestLength === 0) { return response }
 
-		for (let i = 0, length = globalHooks.length; i < length; i++) {
-			const result = await globalHooks[i]!(response, requestOptions);
+		await this.#runHookLayers(globalHooks, instanceHooks, perRequest, perRequestLength, async hook => {
+			const result = await hook(response, requestOptions);
 			if (result) { response = result }
-		}
-
-		for (let i = 0, length = instanceHooks.length; i < length; i++) {
-			const result = await instanceHooks[i]!(response, requestOptions);
-			if (result) { response = result }
-		}
-
-		for (let i = 0; i < perRequestLength; i++) {
-			const result = await perRequest![i]!(response, requestOptions);
-			if (result) { response = result }
-		}
+		});
 
 		return response;
 	}
@@ -1808,89 +1574,120 @@ export class Transportr {
 
 		if (globalHooks.length === 0 && instanceHooks.length === 0 && perRequestLength === 0) { return error }
 
-		for (let i = 0, length = globalHooks.length; i < length; i++) {
-			const result = await globalHooks[i]!(error);
+		await this.#runHookLayers(globalHooks, instanceHooks, perRequest, perRequestLength, async hook => {
+			const result = await hook(error);
 			if (result instanceof HttpError) { error = result }
-		}
-
-		for (let i = 0, length = instanceHooks.length; i < length; i++) {
-			const result = await instanceHooks[i]!(error);
-			if (result instanceof HttpError) { error = result }
-		}
-
-		for (let i = 0; i < perRequestLength; i++) {
-			const result = await perRequest![i]!(error);
-			if (result instanceof HttpError) { error = result }
-		}
+		});
 
 		return error;
 	}
 
 	/**
-	 * It returns a response handler based on the content type of the response.
+	 * Runs shared setup, hook, fetch, and response-hook stages for a request mode.
+	 * @param path The normalized request path.
+	 * @param userOptions The caller's options.
+	 * @param options Method-specific options.
+	 * @param startTime The request's start time for error timing.
+	 * @param finishBeforeError Whether this mode finishes ownership before processing pipeline errors.
+	 * @returns The owned execution and response; each public route retains its completion timing.
+	 */
+	async #executeRequest(path: string | undefined, userOptions: RequestOptions, options: RequestOptions, startTime = performance.now(), finishBeforeError = false): Promise<ExecutedRequest> {
+		let execution: RequestExecutionConfiguration | undefined;
+
+		try {
+			execution = this.#processRequestOptions(userOptions, options);
+			const { configuration, operation } = execution;
+			const requestHooks = configuration.hooks;
+
+			// Run before-request hooks to allow modifications to the URL and configuration.
+			const url = await this.#runBeforeRequestHooks(configuration, Transportr.#createUrl(this, path, configuration.searchParams), requestHooks?.beforeRequest);
+
+			configuration.signal = operation.signalController.signal;
+
+			Transportr.#applyXsrf(configuration, url, this.#origin);
+
+			let response = await this.#request(path, execution, url);
+			operation.trackResponse(response);
+			response = await this.#runAfterResponseHooks(response, configuration, requestHooks?.afterResponse);
+			operation.trackResponse(response);
+
+			return { execution, response };
+		} catch (cause) {
+			const errorOptions = execution?.configuration ?? { ...userOptions, global: userOptions.global ?? this.#options.global };
+			const originalError = Transportr.#toError(cause);
+			const hasBeforeErrorHooks = Transportr.#globalHooks.beforeError.length > 0 || this.#hooks.beforeError.length > 0 || (userOptions.hooks?.beforeError?.length ?? 0) > 0;
+
+			if (finishBeforeError) { execution?.operation.finish() }
+
+			const error = cause instanceof HttpError ? cause : await this.#handleError(path, undefined, { cause: originalError, timing: Transportr.#snapshotTiming(startTime) }, errorOptions);
+
+			if (!finishBeforeError) { execution?.operation.finish() }
+
+			if (!execution && !hasBeforeErrorHooks && !(cause instanceof HttpError)) { throw originalError }
+
+			throw error;
+		}
+	}
+
+	/**
+	 * Runs a decoded request: the shared pipeline followed by the selected response handler, or the handler resolved
+	 * from the response Content-Type when none was selected.
 	 * @param path The path to the resource.
 	 * @param userOptions The user options for the request.
-	 * @param options The options for the request.
-	 * @param responseHandler The response handler for the request.
-	 * @returns A response handler function.
+	 * @param options The method-specific options for the request.
+	 * @param responseHandler The selected response handler, if any.
+	 * @returns A promise that resolves to the decoded response body.
 	 */
-	async #execute<T extends ResponseBody>(path?: string | RequestOptions, userOptions: RequestOptions = {}, options: RequestOptions = {}, responseHandler?: ResponseHandler<NoInfer<T>>): Promise<T | undefined | Result<T | undefined>> {
-		if (isObject(path)) { [ path, userOptions ] = [ undefined, path ] }
+	async #execute(path: string | undefined, userOptions: RequestOptions = {}, options: RequestOptions = {}, responseHandler?: ResponseHandler): Promise<unknown> {
+		Transportr.#assertPath(path);
 
-		let requestExecution: RequestExecutionConfiguration | undefined;
 		let requestConfiguration = userOptions;
 		let operation: RequestOperation | undefined;
 		let global: boolean;
-		let unwrap = userOptions.unwrap !== false;
 		const startTime = performance.now();
-		const resolvedPath = isString(path) ? path : undefined;
+
+		// Start loading the Content-Type resolver so it overlaps the network request.
+		if (!responseHandler && !Transportr.#contentTypeResolver) { void Transportr.#loadContentTypeResolver().catch(() => {}) }
 
 		try {
-			requestExecution = this.#processRequestOptions(userOptions, options);
+			const { execution: requestExecution, response } = await this.#executeRequest(path, userOptions, options, startTime);
 			({ configuration: requestConfiguration, operation } = requestExecution);
 			global = requestExecution.configuration.global;
-			unwrap = requestConfiguration.unwrap !== false;
-			const requestHooks = requestConfiguration.hooks;
-			let url = Transportr.#createUrl(this, resolvedPath, requestConfiguration.searchParams);
-			url = await this.#runBeforeRequestHooks(requestConfiguration, url, requestHooks?.beforeRequest);
-			requestConfiguration.signal = operation.signalController.signal;
-
-			Transportr.#applyXsrf(requestConfiguration, url, this.#origin);
-
-			let response = await this.#request<T>(resolvedPath, requestExecution, url);
-			operation.trackResponse(response);
-			response = await this.#runAfterResponseHooks(response, requestConfiguration, requestHooks?.afterResponse);
-			operation.trackResponse(response);
 
 			try {
-				let handler: ResponseHandler<ResponseBody> | undefined = responseHandler;
+				let handler = responseHandler;
 				if (!handler && response.status !== 204 && response.status !== 205) {
-					handler = this.#getResponseHandler(response.headers.get('content-type'));
+					const contentType = response.headers.get('content-type');
+					if (contentType) {
+						const resolver = Transportr.#contentTypeResolver ?? await Transportr.#awaitContentTypeResolver(response, requestConfiguration.signal ?? undefined);
+						handler = resolver.resolveResponseHandler(contentType, Transportr.#contentTypeHandlers);
+					}
 				}
 
 				if (!handler) { await Transportr.#cancelResponseBody(response) }
-				// Content-type auto-dispatch cannot prove the caller-chosen T, so the result type is a caller assertion until v6.
-				const data = await handler?.(response, { ...requestConfiguration.elementAttributes, signal: requestConfiguration.signal }) as T | undefined;
+				const data = await handler?.(response, { ...requestConfiguration.elementAttributes, signal: requestConfiguration.signal ?? undefined });
 
 				this.#publish({ name: RequestEvent.SUCCESS, data, global });
 
-				return unwrap ? data : [ true, data ];
+				return data;
 			} catch (cause) {
-				throw await this.#handleError(resolvedPath, response, { cause: cause as Error, timing: Transportr.#snapshotTiming(startTime) }, requestConfiguration);
+				throw await this.#handleError(path, response, { cause: cause as Error, timing: Transportr.#snapshotTiming(startTime) }, requestConfiguration);
 			}
 		} catch (cause) {
-			const error = requestExecution === undefined ? Transportr.#toError(cause) : cause instanceof HttpError ? cause : await this.#handleError(resolvedPath, undefined, { cause: Transportr.#toError(cause), timing: Transportr.#snapshotTiming(startTime) }, requestConfiguration);
-			if (!unwrap) { return [ false, error ] }
-			throw error;
+			throw !operation
+				? Transportr.#toError(cause)
+				: cause instanceof HttpError
+					? cause
+					: await this.#handleError(path, undefined, { cause: Transportr.#toError(cause), timing: Transportr.#snapshotTiming(startTime) }, requestConfiguration);
 		} finally {
 			operation?.finish();
 		}
 	}
 
 	/**
-	 * Converts an unknown thrown value into the Error shape used by Result failures.
+	 * Converts an unknown thrown value into an Error.
 	 * @param cause The value thrown by the request setup or execution path.
-	 * @returns An Error instance suitable for a Result failure.
+	 * @returns The value itself when it is an Error, otherwise an Error describing it.
 	 */
 	static #toError(cause: unknown): Error {
 		return cause instanceof Error ? cause : new Error(String(cause));
@@ -2017,7 +1814,7 @@ export class Transportr {
 
 				const requestContentType = Transportr.#mergeHeaders(new Headers(), userHeaders, optHeaders).get(contentTypeHeaderName);
 
-				if (requestContentType === null && headers.get(contentTypeHeaderName) === defaultMediaType.toString()) {
+				if (requestContentType === null && headers.get(contentTypeHeaderName) === defaultContentTypeHeader) {
 					headers.delete(contentTypeHeaderName);
 				}
 			} else {
@@ -2088,31 +1885,6 @@ export class Transportr {
 		if (!isString(url)) { throw new TypeError('Invalid URL') }
 
 		return new URL(url, url.startsWith('/') ? globalThis.location.origin : undefined);
-	}
-
-	/**
-	 * Parses a content-type string into a MediaType instance with caching.
-	 * This method caches parsed MediaType instances to avoid re-parsing the same content-type strings,
-	 * which significantly improves performance for repeated requests with the same content types.
-	 * @param contentType The content-type string to parse.
-	 * @returns The parsed MediaType instance, or undefined if parsing fails.
-	 */
-	static #getOrParseMediaType(contentType: string | null): MediaType | undefined {
-		if (contentType === null) { return }
-
-		// Check the predefined mediaTypes map first (fastest lookup) or the cache
-		const cached = Transportr.#mediaTypeCache.get(contentType);
-
-		if (cached !== null) { return cached }
-
-		// Parse and cache the new MediaType
-		const mediaType = MediaType.parse(contentType) ?? undefined;
-
-		if (mediaType !== undefined) {
-			Transportr.#mediaTypeCache.put(contentType, mediaType);
-		}
-
-		return mediaType;
 	}
 
 	/**
@@ -2196,8 +1968,7 @@ export class Transportr {
 
 	/**
 	 * Publishes an event to the global and instance event handlers.
-	 * Skips entirely when no subscribers are registered for the event — the common case in production —
-	 * which avoids both the CustomEvent allocation and the validateEventName/forEach overhead inside Subscribr.
+	 * Skips entirely when no subscribers are registered for the event to avoid event allocation and dispatch work.
 	 * @param eventObject The event object to publish.
 	 */
 	#publish({ name, event, data, global = true }: PublishOptions): void {
@@ -2208,23 +1979,10 @@ export class Transportr {
 
 		// Lazily allocate the CustomEvent only when at least one subscriber exists.
 		event ??= new CustomEvent(name);
-		const publishOptions = { event, data };
 
-		if (hasGlobal) { Transportr.#globalSubscribr.publish(name, publishOptions) }
+		if (hasGlobal) { Transportr.#globalEventBus.publish(name, event, data) }
 
-		if (hasLocal) { this.#subscribr.publish(name, publishOptions) }
-	}
-
-	/**
-	 * Sets an entry into the handler resolution cache, bounding the cache size to prevent unbounded growth.
-	 * @param contentType The raw Content-Type string.
-	 * @param handler The resolved response handler or null if unhandled.
-	 * @returns The handler that was set in the cache.
-	 */
-	static #cacheResponseHandler<T extends ResponseBody>(contentType: string, handler: ResponseHandler<T> | null): ResponseHandler<T> | undefined {
-		Transportr.#handlerResolutionCache.put(contentType, handler);
-
-		return handler ?? undefined;
+		if (hasLocal) { this.#eventBus.publish(name, event, data) }
 	}
 
 	/**
@@ -2261,35 +2019,6 @@ export class Transportr {
 	}
 
 	/**
-	 * It returns a response handler based on the content type of the response.
-	 * @param contentType The content type of the response.
-	 * @returns A response handler function.
-	 */
-	#getResponseHandler(contentType?: string | null): ResponseHandler | undefined {
-		if (!contentType) { return }
-
-		// Fast path: result already resolved for this exact Content-Type string.
-		if (Transportr.#handlerResolutionCache.has(contentType)) { return Transportr.#handlerResolutionCache.get(contentType) ?? undefined }
-
-		const mediaType = Transportr.#getOrParseMediaType(contentType);
-		if (!mediaType) { return Transportr.#cacheResponseHandler(contentType, null) }
-
-		for (const [ contentTypeKey, responseHandler ] of Transportr.#contentTypeHandlers) {
-			if (mediaType.matches(contentTypeKey)) { return Transportr.#cacheResponseHandler(contentType, responseHandler) }
-		}
-
-		// Structured syntax suffix fallback for types like application/*+json and application/*+xml.
-		const subtype = mediaType.subtype;
-
-		switch (true) {
-			case subtype.endsWith('+json'): { return Transportr.#cacheResponseHandler(contentType, handleJson) }
-			case subtype.endsWith('+xml'): { return Transportr.#cacheResponseHandler(contentType, handleXml) }
-			case mediaType.type === 'text': { return Transportr.#cacheResponseHandler(contentType, handleText) }
-			default: { return Transportr.#cacheResponseHandler(contentType, null) }
-		}
-	}
-
-	/**
 	 * A string representation of the Transportr instance.
 	 * @returns The string 'Transportr'.
 	 */
@@ -2304,6 +2033,9 @@ export class Transportr {
  * @returns True when the value is an HttpError.
  */
 export const isHttpError = (error: unknown): error is HttpError => error instanceof HttpError;
+
+export { safe } from './safe';
+export type { ResponsePromise };
 
 export type {
 	AfterResponseHook,
@@ -2345,4 +2077,4 @@ export type {
 	TypedRequestEventHandler,
 	TypedResponse,
 	XsrfOptions
-} from '@types';
+} from './index.js';

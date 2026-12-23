@@ -1,8 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { Transportr } from '../src/transportr.js';
+import { Transportr, safe } from '../src/transportr.js';
 import { HttpError } from '../src/http-error.js';
 import { ResponseStatus } from '../src/response-status.js';
-import type { RequestOptions } from '../src/@types/index.js';
+import type { RequestOptions } from '../src/index.js';
 import { startTestServer, type TestServer } from './scripts/server.js';
 
 describe('Hooks', () => {
@@ -176,6 +176,56 @@ describe('Hooks', () => {
 	});
 
 	describe('beforeError', () => {
+		it('should route request setup failures through beforeError hooks for every request mode', async () => {
+			const transportr = new Transportr(apiBaseUrl);
+			const beforeError = vi.fn(error => error);
+			transportr.addHooks({ beforeError: [beforeError] });
+			const fetch = vi.spyOn(globalThis, 'fetch');
+
+			const results = await Promise.all([
+				safe(transportr.getJson('/json', { maxErrorBodyBytes: -1, global: false })),
+				safe(transportr.request('/json', { maxErrorBodyBytes: -1, global: false })),
+				safe(transportr.options('/json', { maxErrorBodyBytes: -1, global: false })),
+				safe(transportr.getEventStream('/events', { maxStreamRecordBytes: -1, global: false }))
+			]);
+
+			expect(results).toHaveLength(4);
+			for (const [ success, error ] of results) {
+				expect(success).toBe(false);
+				expect(error).toBeInstanceOf(HttpError);
+				expect((error as HttpError).cause).toBeInstanceOf(RangeError);
+			}
+			expect(beforeError).toHaveBeenCalledTimes(4);
+			expect(fetch).not.toHaveBeenCalled();
+		});
+
+		it('should publish setup failures to error listeners while retaining the original rejection', async () => {
+			const transportr = new Transportr(apiBaseUrl);
+			const errorHandler = vi.fn();
+			transportr.register(Transportr.RequestEvent.ERROR, errorHandler);
+
+			await expect(transportr.getJson('/json', { maxErrorBodyBytes: -1 })).rejects.toBeInstanceOf(RangeError);
+
+			expect(errorHandler).toHaveBeenCalledOnce();
+			expect(errorHandler.mock.calls[0]![1]).toBeInstanceOf(HttpError);
+			expect((errorHandler.mock.calls[0]![1] as HttpError).cause).toBeInstanceOf(RangeError);
+		});
+
+		it('should retain stream completion-before-error timing for pipeline failures', async () => {
+			const transportr = new Transportr(apiBaseUrl);
+			const order: string[] = [];
+			const complete = transportr.register(Transportr.RequestEvent.COMPLETE, () => { order.push('complete') });
+			const error = transportr.register(Transportr.RequestEvent.ERROR, () => { order.push('error') });
+
+			await expect(transportr.getEventStream('/events', {
+				hooks: { beforeRequest: [() => { throw new Error('stream setup failed') }] }
+			})).rejects.toBeInstanceOf(HttpError);
+
+			expect(order).toEqual(['complete', 'error']);
+			transportr.unregister(complete);
+			transportr.unregister(error);
+		});
+
 		it('should preserve HTTP context when a beforeError hook throws', async () => {
 			const beforeError = vi.fn(() => { throw new Error('hook failed') });
 			const transportr = new Transportr(apiBaseUrl);

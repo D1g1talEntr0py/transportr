@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// This file tests the domReady error path in response-handlers.ts.
+// This file tests the domReady error path in dom/handlers.ts.
 // It must run in a Node.js environment where `document` is not globally available,
 // and where jsdom is mocked to fail so we can test the catch() branch.
 
@@ -34,7 +34,7 @@ describe('response-handlers domReady error path', () => {
 			delete (globalThis as any).DocumentFragment;
 
 			// Re-import with fresh module state (vi.mock above will intercept jsdom import)
-			const { handleHtml } = await import('../src/response-handlers.js');
+			const { handleHtml } = await import('../src/dom/handlers.js');
 
 			await expect(
 				handleHtml(new Response('<p>test</p>', { headers: { 'content-type': 'text/html' } }))
@@ -49,7 +49,7 @@ describe('response-handlers domReady error path', () => {
 	it('should reject browser-only loaders promptly in Node even when private jsdom is available', async () => {
 		jsdomMock.fail = false;
 		vi.resetModules();
-		const { handleCss, handleImage, handleScript } = await import('../src/response-handlers.js');
+		const { handleCss, handleImage, handleScript } = await import('../src/dom/handlers.js');
 		const response = new Response('body {}');
 
 		await expect(handleScript(response)).rejects.toThrow('Script loading is only supported in a browser environment');

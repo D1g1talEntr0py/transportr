@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import DOMPurify from 'dompurify';
-import { Transportr } from '../src/transportr.js';
+import { DomTransportr } from '../src/dom.js';
 import { ContentType } from '../src/content-type.js';
 
 // Helper to read blob content for tests
@@ -22,7 +22,7 @@ const readBlobAsText = (blob: Blob): Promise<string> => {
 };
 
 describe('Response Handlers', () => {
-	const transportr = new Transportr('https://example.com');
+	const transportr = new DomTransportr('https://example.com');
 
 	// Mock native fetch
 	const mockFetch = vi.fn();
@@ -211,11 +211,11 @@ describe('Response Handlers', () => {
 		});
 	});
 
-	describe('options as the first argument', () => {
+	describe('options without a path', () => {
 		it('should apply options passed to getHtml without a path', async () => {
 			mockFetch.mockResolvedValue(new Response('<p>Hello</p><script>alert(1)</script>', { headers: { 'Content-Type': ContentType.HTML } }));
 
-			const doc = await transportr.getHtml({ sanitizePreset: 'bypass' }) as Document;
+			const doc = await transportr.getHtml(undefined, { sanitizePreset: 'bypass' });
 
 			expect(doc.querySelector('p')?.textContent).toBe('Hello');
 			expect(doc.querySelector('script')).not.toBeNull();
@@ -224,7 +224,7 @@ describe('Response Handlers', () => {
 		it('should apply options passed to getHtmlFragment without a path', async () => {
 			mockFetch.mockResolvedValue(new Response('<p>Hello</p><script>alert(1)</script>', { headers: { 'Content-Type': ContentType.HTML } }));
 
-			const fragment = await transportr.getHtmlFragment({ sanitizePreset: 'bypass' }) as DocumentFragment;
+			const fragment = await transportr.getHtmlFragment(undefined, { sanitizePreset: 'bypass' });
 
 			expect(fragment.querySelector('p')?.textContent).toBe('Hello');
 			expect(fragment.querySelector('script')).not.toBeNull();
@@ -233,7 +233,7 @@ describe('Response Handlers', () => {
 		it('should apply options passed to getXml without a path', async () => {
 			mockFetch.mockResolvedValue(new Response('<root><script>alert(1)</script></root>', { headers: { 'Content-Type': ContentType.XML } }));
 
-			const doc = await transportr.getXml({ sanitizePreset: 'bypass' }) as Document;
+			const doc = await transportr.getXml(undefined, { sanitizePreset: 'bypass' });
 
 			expect(doc.querySelector('script')).not.toBeNull();
 		});
@@ -241,7 +241,7 @@ describe('Response Handlers', () => {
 		it('should still sanitize when options are passed without a path', async () => {
 			mockFetch.mockResolvedValue(new Response('<p>Hello</p><script>alert(1)</script>', { headers: { 'Content-Type': ContentType.HTML } }));
 
-			const doc = await transportr.getHtml({ timeout: 5000 }) as Document;
+			const doc = await transportr.getHtml(undefined, { timeout: 5000 });
 
 			expect(doc.querySelector('p')?.textContent).toBe('Hello');
 			expect(doc.querySelector('script')).toBeNull();
@@ -378,7 +378,7 @@ describe('Response Handlers', () => {
 		mockFetch.mockResolvedValue(new Response('<p>content</p><script>alert(1)</script>', {
 			headers: { 'Content-Type': ContentType.HTML }
 		}));
-		const client = new Transportr('https://example.com', { sanitization: { allowScripts: true } });
+		const client = new DomTransportr('https://example.com', { sanitization: { allowScripts: true } });
 
 		const fragment = await client.getHtmlFragment('/strict', { sanitization: { allowScripts: false } }) as DocumentFragment;
 
@@ -407,7 +407,7 @@ describe('Response Handlers', () => {
 			headers: { 'Content-Type': ContentType.HTML }
 		}));
 
-		const client = new Transportr('https://example.com', { sanitizePreset: 'bypass' });
+		const client = new DomTransportr('https://example.com', { sanitizePreset: 'bypass' });
 		const fragment = await client.getHtmlFragment('/test') as DocumentFragment;
 
 		expect(fragment).toBeInstanceOf(DocumentFragment);
@@ -421,7 +421,7 @@ describe('Response Handlers', () => {
 			headers: { 'Content-Type': ContentType.HTML }
 		}));
 
-		const client = new Transportr('https://example.com', { sanitizePreset: 'bypass' });
+		const client = new DomTransportr('https://example.com', { sanitizePreset: 'bypass' });
 		const fragment = await client.getHtmlFragment('/test', { sanitizePreset: 'strict' }) as DocumentFragment;
 
 		expect(fragment).toBeInstanceOf(DocumentFragment);
@@ -434,7 +434,7 @@ describe('Response Handlers', () => {
 			headers: { 'Content-Type': ContentType.HTML }
 		}));
 
-		const client = new Transportr('https://example.com').configure({ sanitizePreset: 'bypass' });
+		const client = new DomTransportr('https://example.com').configure({ sanitizePreset: 'bypass' });
 		const fragment = await client.getHtmlFragment('/test') as DocumentFragment;
 
 		expect(fragment).toBeInstanceOf(DocumentFragment);
@@ -472,7 +472,7 @@ describe('Response Handlers', () => {
 			headers: { 'Content-Type': ContentType.HTML }
 		}));
 
-		const client = new Transportr('https://example.com', { sanitizePreset: 'bypass' });
+		const client = new DomTransportr('https://example.com', { sanitizePreset: 'bypass' });
 		const fragment = await client.getHtmlFragment('/test', { sanitizePreset: 'strict' }) as DocumentFragment;
 
 		expect(fragment.querySelector('script')).toBeNull();

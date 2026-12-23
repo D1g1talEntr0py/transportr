@@ -1,21 +1,11 @@
-import { fileURLToPath } from 'url';
-import { dirname, resolve } from 'path';
 import { defineConfig, defineProject } from 'vitest/config';
 import { playwright } from '@vitest/browser-playwright';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-// jsdom is imported lazily by the Node DOM fallback in src/response-handlers.ts. Left to Vite it is
+// jsdom is imported lazily by the Node DOM fallback in src/dom/handlers.ts. Left to Vite it is
 // discovered mid-run, which re-optimizes the shared dep cache and reloads tests in the other projects.
 const optimizeDeps = { exclude: [ 'jsdom' ] };
 
 export default defineConfig({
-	resolve: {
-		alias: {
-			'@src': resolve(__dirname, './src'),
-			'@types': resolve(__dirname, './src/@types')
-		}
-	},
 	optimizeDeps,
 	test: {
 		globals: false,
@@ -29,7 +19,7 @@ export default defineConfig({
 				test: {
 					name: 'integration',
 					environment: 'node',
-					include: ['tests/{global-event-handler,abort-all,all-complete-event,network-integration,environment-specific,signal-controller-cleanup,request-options-optimization,mediatype-caching,hooks,response-handlers-error}.test.ts'],
+					include: ['tests/{global-event-handler,abort-all,all-complete-event,network-integration,environment-specific,signal-controller-cleanup,request-options-optimization,mediatype-caching,hooks,response-handlers-error,lazy-dom,dom-entry,stream-entry}.test.ts'],
 					setupFiles: './tests/scripts/setup.ts'
 				}
 			}),
@@ -41,7 +31,7 @@ export default defineConfig({
 					name: 'unit',
 					environment: 'node',
 					include: ['tests/*.test.ts'],
-					exclude: ['tests/{global-event-handler,abort-all,all-complete-event,network-integration,environment-specific,signal-controller-cleanup,request-options-optimization,mediatype-caching,hooks,response-handlers-error,response-handlers-browser}.test.ts'],
+					exclude: ['tests/{global-event-handler,abort-all,all-complete-event,network-integration,environment-specific,signal-controller-cleanup,request-options-optimization,mediatype-caching,hooks,response-handlers-error,lazy-dom,dom-entry,stream-entry,response-handlers-browser,event-adapter-browser,iife-browser}.test.ts'],
 					setupFiles: './tests/scripts/setup.ts'
 				}
 			}),
@@ -59,7 +49,7 @@ export default defineConfig({
 						provider: playwright(),
 						instances: [{ browser: 'chromium' }],
 					},
-					include: ['tests/response-handlers-browser.test.ts']
+					include: ['tests/{event-adapter-browser,response-handlers-browser,iife-browser}.test.ts']
 				}
 			})
 		],
@@ -67,7 +57,7 @@ export default defineConfig({
 			reporter: ['text', 'json', 'html', 'clover', 'lcov'],
 			reportsDirectory: './tests/coverage',
 			include: ['src/**/*.ts'],
-			exclude: ['node_modules/', 'src/@types/'],
+			exclude: ['node_modules/', 'src/index.ts', 'src/core.ts'],
 			clean: true
 		}
 	}

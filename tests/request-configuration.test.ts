@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { Transportr } from '../src/transportr.js';
-import type { RequestOptions } from '../src/@types/index.js';
+import type { RequestOptions } from '../src/index.js';
 import { HttpError } from '../src/http-error.js';
 import { startTestServer, type TestServer } from './scripts/server.js';
 
@@ -107,7 +107,7 @@ describe('Request configuration', () => {
 		it('should deep merge an instance body with a request body', async () => {
 			const transportr = new Transportr(echoUrl, { body: { source: 'instance', nested: { keep: true } } });
 
-			const { body } = await transportr.post({ source: 'request', nested: { added: true } }) as unknown as Echo;
+			const { body } = await transportr.post(undefined, { source: 'request', nested: { added: true } }) as unknown as Echo;
 
 			expect(JSON.parse(body)).toEqual({ source: 'request', nested: { keep: true, added: true } });
 		});
@@ -115,7 +115,7 @@ describe('Request configuration', () => {
 		it('should send a raw body as-is and let the runtime set the content type', async () => {
 			const transportr = new Transportr(echoUrl, { body: { source: 'instance' } });
 
-			const { body, headers } = await transportr.post(new URLSearchParams({ raw: 'yes' })) as unknown as Echo;
+			const { body, headers } = await transportr.post(undefined, new URLSearchParams({ raw: 'yes' })) as unknown as Echo;
 
 			expect(body).toBe('raw=yes');
 			expect(headers['content-type']).toContain('application/x-www-form-urlencoded');
@@ -125,7 +125,7 @@ describe('Request configuration', () => {
 			const transportr = new Transportr(echoUrl);
 			const bytes = new Uint8Array([ 1, 2, 3 ]);
 
-			const { body, headers } = await transportr.post(bytes, {
+			const { body, headers } = await transportr.post(undefined, bytes, {
 				headers: { 'content-type': 'application/x-protobuf' }
 			}) as unknown as Echo;
 

@@ -1,6 +1,6 @@
-import type { DisposableResponse } from '@src/@types';
-import { abortEvent } from '@src/constants';
-import type { SignalController } from '@src/signal-controller';
+import type { DisposableResponse } from './index.js';
+import { abortEvent } from './internal-constants.js';
+import type { SignalController } from './signal-controller.js';
 
 type RequestFinalizer = (operation: RequestOperation, startTime: number, global: boolean) => void;
 

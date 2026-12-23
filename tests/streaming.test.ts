@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Transportr } from '../src/transportr.js';
 import { HttpError } from '../src/http-error.js';
-import type { ServerSentEvent } from '../src/@types/index.js';
+import type { ServerSentEvent } from '../src/index.js';
 
 /**
  * Creates a ReadableStream from string or byte chunks, simulating a streaming response.
@@ -844,13 +844,13 @@ describe('Streaming Features', () => {
 		});
 	});
 
-	describe('getEventStream with options as first argument', () => {
-		it('should accept options object as the first argument without a path', async () => {
+	describe('getEventStream with options and no path', () => {
+		it('should accept options without a path', async () => {
 			const transportr = new Transportr('https://api.example.com/stream');
 			mockFetch.mockResolvedValueOnce(createStreamingResponse(['data: hello\n\n']));
 
 			const events: ServerSentEvent[] = [];
-			for await (const event of await transportr.getEventStream({ method: 'GET' }) as AsyncIterable<ServerSentEvent>) {
+			for await (const event of await transportr.getEventStream(undefined, { method: 'GET' }) as AsyncIterable<ServerSentEvent>) {
 				events.push(event);
 			}
 
@@ -859,8 +859,8 @@ describe('Streaming Features', () => {
 		});
 	});
 
-	describe('getJsonStream with options as first argument', () => {
-		it('should accept options object as the first argument without a path', async () => {
+	describe('getJsonStream with options and no path', () => {
+		it('should accept options without a path', async () => {
 			const transportr = new Transportr('https://api.example.com/export');
 			mockFetch.mockResolvedValueOnce(new Response(
 				createStream(['{"id":1}\n']),
@@ -868,7 +868,7 @@ describe('Streaming Features', () => {
 			));
 
 			const records: unknown[] = [];
-			for await (const record of await transportr.getJsonStream({ method: 'GET' }) as AsyncIterable<unknown>) {
+			for await (const record of await transportr.getJsonStream(undefined, { method: 'GET' }) as AsyncIterable<unknown>) {
 				records.push(record);
 			}
 
@@ -877,7 +877,7 @@ describe('Streaming Features', () => {
 		});
 	});
 
-	describe('Stream error handling with default unwrap', () => {
+	describe('Stream error handling', () => {
 		it('should throw HttpError from getEventStream when server returns error', async () => {
 			const transportr = new Transportr('https://api.example.com');
 			mockFetch.mockResolvedValueOnce(new Response('Unauthorized', {

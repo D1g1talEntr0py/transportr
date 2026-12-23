@@ -81,6 +81,39 @@ describe('Content type handler dispatch (jsdom)', () => {
 		expect(handler).not.toHaveBeenCalled();
 	});
 
+	it('should prioritize a registered handler over a built-in and restore the built-in after unregistering', async () => {
+		const handler = vi.fn(async (response: Response) => `custom:${await response.text()}`);
+		respondWith('{"ok":true}', 'application/json');
+		Transportr.registerContentTypeHandler('application/json', handler);
+
+		try {
+			await expect(transportr.get('/json')).resolves.toBe('custom:{"ok":true}');
+			expect(Transportr.unregisterContentTypeHandler('application/json')).toBe(true);
+			respondWith('{"ok":true}', 'application/json');
+			await expect(transportr.get('/json')).resolves.toEqual({ ok: true });
+		} finally {
+			Transportr.unregisterContentTypeHandler('application/json');
+		}
+	});
+
+	it('should use the text fallback for text subtypes', async () => {
+		respondWith('plain fallback', 'text/csv');
+
+		await expect(transportr.get('/text')).resolves.toBe('plain fallback');
+	});
+
+	it('should leave malformed and unsupported content types undecoded', async () => {
+		for (const contentType of [ 'invalid content type', 'application/x-unknown' ]) {
+			const bodyCancelled = vi.fn();
+			const response = new Response(new ReadableStream<Uint8Array>({ cancel: bodyCancelled }));
+			Object.defineProperty(response, 'headers', { value: { get: () => contentType } });
+			vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(response);
+
+			await expect(transportr.get('/unhandled')).resolves.toBeUndefined();
+			expect(bodyCancelled).toHaveBeenCalledOnce();
+		}
+	});
+
 	it('should not automatically execute JavaScript or inject CSS on generic get() (SEC-3)', async () => {
 		const createElementSpy = vi.spyOn(document, 'createElement');
 		respondWith('window.__injected = true;', 'text/javascript');

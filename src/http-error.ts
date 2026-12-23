@@ -1,5 +1,5 @@
-import type { ResponseStatus } from '@src/response-status';
-import type { ResponseBody, RequestTiming, HttpErrorOptions } from '@src/@types/core';
+import type { ResponseStatus } from './response-status.js';
+import type { ResponseBody, RequestTiming, HttpErrorOptions } from './core.js';
 
 /**
  * An error that represents an HTTP error response.

@@ -1,5 +1,5 @@
-import { requestBodyMethods } from './constants';
-import type { JsonString, JsonValue, RequestBodyMethod, RequestMethod } from '@types';
+import { requestBodyMethods } from './internal-constants.js';
+import type { JsonString, JsonValue, RequestBodyMethod, RequestMethod, ResourceLoaderOptions, ResponseHandler } from './index.js';
 
 /**
  * Type guard to check if a request method accepts a body.
@@ -68,7 +68,7 @@ export const getCookieValue = (name: string): string | undefined => {
  * @param data The object to serialize - must be JSON-serializable.
  * @returns The serialized JSON string.
  */
-export const serialize = <const T>(data: JsonValue<T>): JsonString<T> => JSON.stringify(data) as JsonString<T>;
+export const serialize =  JSON.stringify as <const T>(data: JsonValue<T>) => JsonString<T>;
 
 /**
  * Type predicate to check if a value is a string
@@ -109,14 +109,14 @@ export const objectMerge = (...objects: Record<string, unknown>[]): Record<strin
 	const target = {} as Record<string, unknown>;
 
 	for (let s = 0, sLength = objects.length; s < sLength; s++) {
-		const source = objects[s]!;
+		const source = objects[s];
 
 		if (!isObject(source)) { return undefined }
 
 		const keys = Object.keys(source);
 
 		for (let i = 0, length = keys.length; i < length; i++) {
-			const property = keys[i]!;
+			const property = keys[i];
 			const sourceValue = source[property];
 			const targetValue = target[property];
 
@@ -145,3 +145,29 @@ export const objectMerge = (...objects: Record<string, unknown>[]): Record<strin
 
 	return target;
 };
+
+/**
+ * Settles like `promise`, unless `signal` aborts first, in which case it rejects with the abort reason.
+ * @param promise The pending work.
+ * @param signal The signal that cancels waiting.
+ * @returns A promise settled by whichever happens first.
+ */
+export const unlessAborted = <T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> => {
+	if (!signal) { return promise }
+
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = (): void => { reject(signal.reason as Error) };
+		if (signal.aborted) { onAbort(); return }
+
+		signal.addEventListener('abort', onAbort, { once: true });
+		void promise.then(resolve, reject).finally(() => { signal.removeEventListener('abort', onAbort) });
+	});
+};
+
+/**
+ * Annotates a response handler with the media range it requests via the `Accept` header.
+ * @param accept The media range sent as the request `Accept` header when the handler is selected explicitly.
+ * @param handler The response handler.
+ * @returns The same handler carrying its `accept` metadata.
+ */
+export const accepting = <T>(accept: string, handler: (response: Response, options?: ResourceLoaderOptions) => Promise<T>): ResponseHandler<T> => Object.assign(handler, { accept });

@@ -7,12 +7,13 @@
  * DocumentFragments — making it unsuitable for verifying bypass preset correctness.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DomTransportr } from '../src/dom.js';
 import { Transportr } from '../src/transportr.js';
 import { ContentType } from '../src/content-type.js';
-import { handleCss, handleImage, handleScript } from '../src/response-handlers.js';
+import { handleCss, handleImage, handleScript } from '../src/dom/handlers.js';
 
 describe('Response Handlers (browser)', () => {
-	const transportr = new Transportr('https://example.com');
+	const transportr = new DomTransportr('https://example.com');
 	const mockFetch = vi.fn();
 
 	beforeEach(() => {
@@ -165,7 +166,7 @@ describe('Response Handlers (browser)', () => {
 				{ headers: { 'Content-Type': ContentType.HTML } }
 			));
 
-			const client = new Transportr('https://example.com', { sanitizePreset: 'bypass' });
+			const client = new DomTransportr('https://example.com', { sanitizePreset: 'bypass' });
 			const fragment = await client.getHtmlFragment('/test') as DocumentFragment;
 
 			expect(fragment).toBeInstanceOf(DocumentFragment);
@@ -180,7 +181,7 @@ describe('Response Handlers (browser)', () => {
 				{ headers: { 'Content-Type': ContentType.HTML } }
 			));
 
-			const client = new Transportr('https://example.com', { sanitizePreset: 'bypass' });
+			const client = new DomTransportr('https://example.com', { sanitizePreset: 'bypass' });
 			const fragment = await client.getHtmlFragment('/test', { sanitizePreset: 'strict' }) as DocumentFragment;
 
 			expect(fragment).toBeInstanceOf(DocumentFragment);
@@ -207,7 +208,7 @@ describe('Response Handlers (browser)', () => {
 				{ headers: { 'Content-Type': ContentType.HTML } }
 			));
 
-			const client = new Transportr('https://example.com', { sanitizePreset: 'bypass' });
+			const client = new DomTransportr('https://example.com', { sanitizePreset: 'bypass' });
 			const fragment = await client.getHtmlFragment('/test', { sanitizePreset: 'strict' }) as DocumentFragment;
 
 			expect(fragment).toBeInstanceOf(DocumentFragment);
@@ -272,6 +273,16 @@ describe('Response Handlers (browser)', () => {
 			expect(image).toBeInstanceOf(HTMLImageElement);
 			expect(image.naturalWidth).toBe(1);
 			expect(image.naturalHeight).toBe(1);
+		});
+
+		it('should decode an image through the root entry without the /dom conveniences', async () => {
+			const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), (character) => character.charCodeAt(0));
+			mockFetch.mockResolvedValue(new Response(png, { headers: { 'Content-Type': ContentType.PNG } }));
+
+			const image = await new Transportr('https://example.com').get('/image.png');
+
+			expect(image).toBeInstanceOf(HTMLImageElement);
+			expect((image as HTMLImageElement).naturalWidth).toBe(1);
 		});
 
 		it('should reject when the payload cannot be decoded as an image', async () => {

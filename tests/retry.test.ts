@@ -219,9 +219,9 @@ describe('Retry', () => {
 				}));
 
 			const transportr = new Transportr('http://example.com');
-			const result = await transportr.post<{ id: number }>('/test', { data: 'test' }, {
+			const result = await transportr.post('/test', { data: 'test' }, {
 				retry: { limit: 2, methods: ['POST'], delay: 1, backoffFactor: 1 }
-			});
+			}).json<{ id: number }>();
 
 			expect(fetchSpy).toHaveBeenCalledTimes(2);
 			expect(result).toEqual({ id: 1 });

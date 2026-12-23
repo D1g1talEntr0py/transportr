@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach, expectTypeOf } from 'vitest';
 import { Transportr } from '../src/transportr.js';
-import type { TransferStatus, RequestBody } from '../src/@types/index.js';
+import type { TransferStatus, RequestBody } from '../src/index.js';
 
 function acceptsStreamBody<T>(body: RequestBody<T>): ReadableStream<T> {
 	return body as ReadableStream<T>;
